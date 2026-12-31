@@ -1,0 +1,2853 @@
+use crate::codegen::{self, CodegenLang, SchemaHealthSeverity};
+use crate::db;
+use crate::models::{
+    CellValue, ConnectionConfig, DbDriver, DbObject, ForeignKeyInfo, QueryHistoryEntry,
+    QueryResult, TableStructure,
+};
+use crate::sql_intel::{
+    self, MongoCompletionProvider, RedisCompletionProvider, SqlCompletionProvider, SqlSchemaCache,
+    SqlSyntaxError,
+};
+use crate::ui::components::{
+    BadgeTone, btn_danger, btn_icon, btn_outline, btn_primary, card_header, empty_state,
+    segmented_bar, segmented_tab, shadcn_badge, status_banner, ui_card,
+};
+use crate::ui::theme::parse_hex_hsla;
+use gpui_kit::assets::IconName as AssetIcon;
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{
+    ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem,
+};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::table::{
+    Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
+};
+use gpui_kit::{
+    App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    uniform_list,
+};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::{Arc, RwLock};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Data,
+    Structure,
+    Sql,
+}
+
+#[derive(Clone)]
+pub enum TableRowAction {
+    FilterByCell(usize, usize),
+    FollowForeignKey(ForeignKeyInfo, CellValue),
+    SetCellNull(usize, usize),
+    DeleteRow(usize),
+}
+
+#[derive(Clone)]
+pub struct LinkedRowEntry {
+    pub fk: ForeignKeyInfo,
+    pub lookup_value: CellValue,
+    pub structure: TableStructure,
+    pub row: Option<Vec<CellValue>>,
+    pub columns: Vec<String>,
+    pub error: Option<String>,
+}
+
+pub struct ResultTableDelegate {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<CellValue>>,
+    /// Precomputed `(display_text, is_null)` per cell for zero-allocation `render_td`.
+    pub display_rows: Vec<Vec<(SharedString, bool)>>,
+    pub null_color: gpui_kit::Hsla,
+    pub primary_color: gpui_kit::Hsla,
+    pub object_name: String,
+    pub read_only: bool,
+    pub allow_mutations: bool,
+    pub right_clicked_col: usize,
+    pub safe_mode: bool,
+    pub masked_cols: Vec<bool>,
+    pub fk_by_col_ix: Vec<Option<ForeignKeyInfo>>,
+    pub workspace: Option<WeakEntity<ConnectionWorkspace>>,
+}
+
+impl ResultTableDelegate {
+    fn build_display_row(row: &[CellValue], masked_cols: &[bool], safe_mode: bool) -> Vec<(SharedString, bool)> {
+        row.iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let is_null = c.is_null();
+                if safe_mode && !is_null && masked_cols.get(i).copied().unwrap_or(false) {
+                    return (SharedString::from("••••••••"), false);
+                }
+                let s = c.display();
+                let disp: SharedString = if s.len() > 140 {
+                    let mut end = 140;
+                    while !s.is_char_boundary(end) && end > 0 {
+                        end -= 1;
+                    }
+                    format!("{}…", &s[..end]).into()
+                } else {
+                    s.into()
+                };
+                (disp, is_null)
+            })
+            .collect()
+    }
+
+    pub fn set_safe_mode(&mut self, safe_mode: bool) {
+        if self.safe_mode == safe_mode {
+            return;
+        }
+        self.safe_mode = safe_mode;
+        self.display_rows = self
+            .rows
+            .iter()
+            .map(|r| Self::build_display_row(r, &self.masked_cols, safe_mode))
+            .collect();
+    }
+
+    pub fn set_foreign_keys(&mut self, map: &HashMap<String, ForeignKeyInfo>) {
+        self.fk_by_col_ix = self
+            .columns
+            .iter()
+            .map(|col| map.get(col.name.as_ref()).cloned())
+            .collect();
+    }
+
+    pub fn from_result(
+        res: &QueryResult,
+        null_color: gpui_kit::Hsla,
+        primary_color: gpui_kit::Hsla,
+        object_name: String,
+        read_only: bool,
+        allow_mutations: bool,
+        safe_mode: bool,
+        foreign_keys_by_col: HashMap<String, ForeignKeyInfo>,
+        workspace: Option<WeakEntity<ConnectionWorkspace>>,
+    ) -> Self {
+        let masked_cols: Vec<bool> = res
+            .columns
+            .iter()
+            .map(|name| codegen::is_sensitive_column(name))
+            .collect();
+        let columns: Vec<Column> = res
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut col = Column::new(format!("col_{i}"), name.clone()).sortable();
+                col.width = px(180.0);
+                col.min_width = px(80.0);
+                col
+            })
+            .collect();
+        let display_rows = res
+            .rows
+            .iter()
+            .map(|r| Self::build_display_row(r, &masked_cols, safe_mode))
+            .collect();
+        let fk_by_col_ix = columns
+            .iter()
+            .map(|col| foreign_keys_by_col.get(col.name.as_ref()).cloned())
+            .collect();
+        Self {
+            columns,
+            rows: res.rows.clone(),
+            display_rows,
+            null_color,
+            primary_color,
+            object_name,
+            read_only,
+            allow_mutations,
+            right_clicked_col: 0,
+            safe_mode,
+            masked_cols,
+            fk_by_col_ix,
+            workspace,
+        }
+    }
+
+    pub fn empty(null_color: gpui_kit::Hsla, primary_color: gpui_kit::Hsla) -> Self {
+        Self {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            display_rows: Vec::new(),
+            null_color,
+            primary_color,
+            object_name: String::new(),
+            read_only: true,
+            allow_mutations: false,
+            right_clicked_col: 0,
+            safe_mode: false,
+            masked_cols: Vec::new(),
+            fk_by_col_ix: Vec::new(),
+            workspace: None,
+        }
+    }
+
+    fn row_as_json(&self, row_ix: usize) -> String {
+        let mut map = serde_json::Map::new();
+        if let Some(row) = self.rows.get(row_ix) {
+            for (i, col) in self.columns.iter().enumerate() {
+                let val = match row.get(i) {
+                    Some(CellValue::Null) | None => serde_json::Value::Null,
+                    Some(CellValue::Bool(b)) => serde_json::Value::Bool(*b),
+                    Some(CellValue::Int(n)) => serde_json::json!(n),
+                    Some(CellValue::Float(f)) => serde_json::json!(f),
+                    Some(CellValue::Text(s)) | Some(CellValue::Json(s)) => {
+                        serde_json::Value::String(s.clone())
+                    }
+                    Some(CellValue::Bytes(b)) => serde_json::Value::String(hex::encode(b)),
+                };
+                map.insert(col.name.to_string(), val);
+            }
+        }
+        serde_json::to_string_pretty(&map).unwrap_or_default()
+    }
+
+    fn row_as_sql_insert(&self, row_ix: usize) -> String {
+        let table = if self.object_name.is_empty() {
+            "table_name"
+        } else {
+            &self.object_name
+        };
+        let cols: Vec<String> = self
+            .columns
+            .iter()
+            .map(|c| format!("\"{}\"", c.name))
+            .collect();
+        let vals: Vec<String> = self
+            .rows
+            .get(row_ix)
+            .map(|r| r.iter().map(|c| c.as_sql_literal()).collect())
+            .unwrap_or_default();
+        format!(
+            "INSERT INTO \"{table}\" ({}) VALUES ({});",
+            cols.join(", "),
+            vals.join(", ")
+        )
+    }
+}
+
+impl TableDelegate for ResultTableDelegate {
+    fn columns_count(&self, _cx: &App) -> usize {
+        self.columns.len()
+    }
+
+    fn rows_count(&self, _cx: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, col_ix: usize, _cx: &App) -> Column {
+        self.columns.get(col_ix).cloned().unwrap_or_default()
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        if let Some(col) = self.columns.get_mut(col_ix) {
+            col.sort = Some(sort);
+        }
+        match sort {
+            ColumnSort::Ascending => {
+                let mut paired: Vec<_> = self
+                    .rows
+                    .drain(..)
+                    .zip(self.display_rows.drain(..))
+                    .collect();
+                paired.sort_by(|a, b| {
+                    let av = a.1.get(col_ix).map(|c| c.0.as_ref()).unwrap_or("");
+                    let bv = b.1.get(col_ix).map(|c| c.0.as_ref()).unwrap_or("");
+                    av.cmp(bv)
+                });
+                for (r, d) in paired {
+                    self.rows.push(r);
+                    self.display_rows.push(d);
+                }
+            }
+            ColumnSort::Descending => {
+                let mut paired: Vec<_> = self
+                    .rows
+                    .drain(..)
+                    .zip(self.display_rows.drain(..))
+                    .collect();
+                paired.sort_by(|a, b| {
+                    let av = a.1.get(col_ix).map(|c| c.0.as_ref()).unwrap_or("");
+                    let bv = b.1.get(col_ix).map(|c| c.0.as_ref()).unwrap_or("");
+                    bv.cmp(av)
+                });
+                for (r, d) in paired {
+                    self.rows.push(r);
+                    self.display_rows.push(d);
+                }
+            }
+            ColumnSort::Default => {}
+        }
+        cx.notify();
+    }
+
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        mut menu: PopupMenu,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let col_ix = self
+            .right_clicked_col
+            .min(self.columns.len().saturating_sub(1));
+        let cell_val = self
+            .rows
+            .get(row_ix)
+            .and_then(|r| r.get(col_ix))
+            .cloned()
+            .unwrap_or(CellValue::Null);
+        let cell_text = cell_val.display();
+        let row_json = self.row_as_json(row_ix);
+        let row_sql = self.row_as_sql_insert(row_ix);
+        let col_name = self
+            .columns
+            .get(col_ix)
+            .map(|c| c.name.to_string())
+            .unwrap_or_else(|| "value".to_string());
+
+        if let (Some(Some(fk)), Some(ws)) = (
+            self.fk_by_col_ix.get(col_ix).cloned(),
+            self.workspace.clone(),
+        ) {
+            if !cell_val.is_null() {
+                let target_tbl = fk.target_table.clone();
+                let val_clone = cell_val.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(format!("Inspect Linked Row → {target_tbl}"))
+                            .icon(IconName::ExternalLink)
+                            .on_click(move |_, window, cx| {
+                                if let Some(ent) = ws.upgrade() {
+                                    ent.update(cx, |this, cx| {
+                                        this.handle_table_action(
+                                            TableRowAction::FollowForeignKey(
+                                                fk.clone(),
+                                                val_clone.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    )
+                    .separator();
+            }
+        }
+
+        menu = menu
+            .item(
+                PopupMenuItem::new(format!("Copy Cell ({col_name})"))
+                    .icon(IconName::Copy)
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(cell_text.clone()));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Copy Row as JSON")
+                    .icon(IconName::Copy)
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(row_json.clone()));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Copy Row as SQL INSERT")
+                    .icon(IconName::Copy)
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(row_sql.clone()));
+                    }),
+            );
+
+        if let Some(ws) = self.workspace.clone() {
+            let ws_filter = ws.clone();
+            menu = menu.item(
+                PopupMenuItem::new(format!("Filter by {col_name}"))
+                    .icon(IconName::Search)
+                    .on_click(move |_, window, cx| {
+                        if let Some(ent) = ws_filter.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                this.handle_table_action(
+                                    TableRowAction::FilterByCell(row_ix, col_ix),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }),
+            );
+
+            if self.allow_mutations && !self.read_only {
+                let ws_null = ws.clone();
+                let ws_del = ws;
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(format!("Set {col_name} = NULL")).on_click(
+                            move |_, window, cx| {
+                                if let Some(ent) = ws_null.upgrade() {
+                                    ent.update(cx, |this, cx| {
+                                        this.handle_table_action(
+                                            TableRowAction::SetCellNull(row_ix, col_ix),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            },
+                        ),
+                    )
+                    .item(
+                        PopupMenuItem::new("Delete Row")
+                            .icon(IconName::Delete)
+                            .danger()
+                            .on_click(move |_, window, cx| {
+                                if let Some(ent) = ws_del.upgrade() {
+                                    ent.update(cx, |this, cx| {
+                                        this.handle_table_action(
+                                            TableRowAction::DeleteRow(row_ix),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    );
+            }
+        }
+
+        menu
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let (display, is_null) = self
+            .display_rows
+            .get(row_ix)
+            .and_then(|r| r.get(col_ix))
+            .cloned()
+            .unwrap_or_else(|| (SharedString::from("NULL"), true));
+
+        let fk_opt = if !is_null {
+            self.fk_by_col_ix.get(col_ix).and_then(|f| f.as_ref())
+        } else {
+            None
+        };
+
+        let mut row_el = h_flex()
+            .w_full()
+            .gap_1p5()
+            .items_center()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .truncate()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .when(is_null, |this| this.text_color(self.null_color).italic())
+                    .child(display),
+            );
+
+        if let (Some(fk), Some(ws), Some(cell_val)) = (
+            fk_opt,
+            self.workspace.as_ref(),
+            self.rows.get(row_ix).and_then(|r| r.get(col_ix)),
+        ) {
+            let fk = fk.clone();
+            let ws = ws.clone();
+            let cell_val = cell_val.clone();
+            row_el = row_el.child(
+                div()
+                    .id(("fk-jmp", row_ix * 1000 + col_ix))
+                    .px_1()
+                    .py(px(1.))
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .bg(self.primary_color.opacity(0.16))
+                    .border_1()
+                    .border_color(self.primary_color.opacity(0.35))
+                    .hover(|s| s.bg(self.primary_color.opacity(0.3)))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(ent) = ws.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                this.handle_table_action(
+                                    TableRowAction::FollowForeignKey(fk.clone(), cell_val.clone()),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    })
+                    .child(
+                        Icon::new(AssetIcon::ExternalLink)
+                            .size(px(11.))
+                            .text_color(self.primary_color),
+                    ),
+            );
+        }
+
+        row_el
+    }
+
+    fn cell_text(&self, row_ix: usize, col_ix: usize, _cx: &App) -> String {
+        self.rows
+            .get(row_ix)
+            .and_then(|r| r.get(col_ix))
+            .map(|c| c.display())
+            .unwrap_or_default()
+    }
+}
+
+pub struct ConnectionWorkspace {
+    pub config: ConnectionConfig,
+    pub mode: WorkspaceMode,
+    pub page_size: usize,
+
+    // Objects sidebar (cached filtered view for snappy uniform_list rendering)
+    pub objects: Vec<DbObject>,
+    pub filtered_objects: Vec<DbObject>,
+    pub object_filter_input: Entity<InputState>,
+    pub object_filter: String,
+    pub selected_object: Option<DbObject>,
+    pub loading_objects: bool,
+
+    // Data browser state
+    pub where_input: Entity<InputState>,
+    pub page: usize,
+    pub data_result: Option<QueryResult>,
+    pub data_table: Entity<TableState<ResultTableDelegate>>,
+    pub loading_data: bool,
+    pub selected_cell: Option<(usize, usize)>,
+    pub cell_editor_input: Entity<InputState>,
+
+    // Foreign Key right sidebar stack
+    pub fk_stack: Vec<LinkedRowEntry>,
+    pub fk_loading: bool,
+
+    // Structure & SQL Schema Cache (shared with SqlCompletionProvider)
+    pub structure: Option<TableStructure>,
+    pub loading_structure: bool,
+    pub schema_cache: Arc<RwLock<SqlSchemaCache>>,
+    pub codegen_lang: CodegenLang,
+    pub codegen_editor: Entity<EditorState>,
+    pub codegen_cache_key: Option<(String, CodegenLang, usize)>,
+    pub safe_mode: bool,
+
+    // SQL / Query Editor state
+    pub sql_editor: Entity<EditorState>,
+    pub sql_syntax_errors: Vec<SqlSyntaxError>,
+    pub sql_result: Option<QueryResult>,
+    pub sql_table: Entity<TableState<ResultTableDelegate>>,
+    pub running_sql: bool,
+    pub query_history: Vec<QueryHistoryEntry>,
+    pub show_history: bool,
+
+    pub status_banner: Option<(bool, String)>,
+    _subs: Vec<Subscription>,
+}
+
+impl ConnectionWorkspace {
+    pub fn new(
+        _tab_id: String,
+        config: ConnectionConfig,
+        page_size: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let null_color = cx.theme().muted_foreground;
+        let primary_color = cx.theme().primary;
+        let object_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(format!("Filter {}...", config.driver.object_noun()))
+        });
+        let where_placeholder = if config.driver == DbDriver::MongoDb {
+            "Filter JSON e.g. {\"active\": true}"
+        } else {
+            "WHERE clause e.g. id > 10"
+        };
+        let where_input = cx.new(|cx| InputState::new(window, cx).placeholder(where_placeholder));
+        let cell_editor_input = cx.new(|cx| InputState::new(window, cx).placeholder("Cell value"));
+
+        let schema_cache = Arc::new(RwLock::new(SqlSchemaCache::default()));
+        let completion_provider: Rc<dyn gpui_kit::component::input::CompletionProvider> =
+            match config.driver {
+                DbDriver::Postgres | DbDriver::Sqlite => {
+                    Rc::new(SqlCompletionProvider::new(Arc::clone(&schema_cache)))
+                }
+                DbDriver::Redis => Rc::new(RedisCompletionProvider::new(Arc::clone(&schema_cache))),
+                DbDriver::MongoDb => Rc::new(MongoCompletionProvider::new(Arc::clone(&schema_cache))),
+            };
+
+        let lang = if config.driver.is_sql() {
+            "sql"
+        } else if config.driver == DbDriver::MongoDb {
+            "javascript"
+        } else {
+            "text"
+        };
+        let default_sql = config.driver.query_placeholder().to_string();
+        let sql_editor = cx.new(|cx| {
+            let mut ed = EditorState::new(window, cx)
+                .language(lang)
+                .default_value(&default_sql);
+            ed.lsp_mut().completion_provider = Some(completion_provider);
+            ed
+        });
+
+        let codegen_editor = cx.new(|cx| EditorState::new(window, cx).language("rust"));
+
+        let data_table = cx.new(|cx| {
+            TableState::new(
+                ResultTableDelegate::empty(null_color, primary_color),
+                window,
+                cx,
+            )
+            .cell_selectable(true)
+        });
+        let sql_table = cx.new(|cx| {
+            TableState::new(
+                ResultTableDelegate::empty(null_color, primary_color),
+                window,
+                cx,
+            )
+            .cell_selectable(true)
+        });
+
+        let filter_sub = cx.subscribe_in(&object_filter_input, window, |this, state, ev, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.object_filter = state.read(cx).value().to_string();
+                this.rebuild_filtered_objects();
+                cx.notify();
+            }
+        });
+
+        let sql_sub = cx.subscribe_in(&sql_editor, window, |this, state, ev, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.validate_current_sql(state, cx);
+            }
+        });
+
+        let data_sub = cx.subscribe_in(&data_table, window, |this, table, ev, window, cx| {
+            match ev {
+                TableEvent::SelectCell(r, c) | TableEvent::DoubleClickedCell(r, c) => {
+                    this.selected_cell = Some((*r, *c));
+                    let val = table
+                        .read(cx)
+                        .delegate()
+                        .rows
+                        .get(*r)
+                        .and_then(|row| row.get(*c))
+                        .map(|v| v.display())
+                        .unwrap_or_default();
+                    this.cell_editor_input
+                        .update(cx, |s, cx| s.set_value(&val, window, cx));
+                    cx.notify();
+                }
+                TableEvent::RightClickedCell(r, c) => {
+                    this.selected_cell = Some((*r, *c));
+                    table.update(cx, |t, _| {
+                        t.delegate_mut().right_clicked_col = *c;
+                    });
+                }
+                TableEvent::SelectRow(r) => {
+                    this.selected_cell = Some((*r, 0));
+                    cx.notify();
+                }
+                _ => {}
+            }
+        });
+
+        let sql_tbl_sub = cx.subscribe_in(&sql_table, window, |_, table, ev, _, cx| {
+            if let TableEvent::RightClickedCell(_, c) = ev {
+                table.update(cx, |t, _| {
+                    t.delegate_mut().right_clicked_col = *c;
+                });
+            }
+        });
+
+        let mut ws = Self {
+            config,
+            mode: WorkspaceMode::Data,
+            page_size: page_size.max(25),
+            objects: Vec::new(),
+            filtered_objects: Vec::new(),
+            object_filter_input,
+            object_filter: String::new(),
+            selected_object: None,
+            loading_objects: false,
+            where_input,
+            page: 0,
+            data_result: None,
+            data_table,
+            loading_data: false,
+            selected_cell: None,
+            cell_editor_input,
+            fk_stack: Vec::new(),
+            fk_loading: false,
+            structure: None,
+            loading_structure: false,
+            schema_cache,
+            codegen_lang: CodegenLang::Rust,
+            codegen_editor,
+            codegen_cache_key: None,
+            safe_mode: false,
+            sql_editor,
+            sql_syntax_errors: Vec::new(),
+            sql_result: None,
+            sql_table,
+            running_sql: false,
+            query_history: Vec::new(),
+            show_history: false,
+            status_banner: None,
+            _subs: vec![filter_sub, sql_sub, data_sub, sql_tbl_sub],
+        };
+        ws.refresh_objects(cx);
+        ws
+    }
+
+    fn rebuild_filtered_objects(&mut self) {
+        let q = self.object_filter.trim().to_lowercase();
+        self.filtered_objects = self
+            .objects
+            .iter()
+            .filter(|o| q.is_empty() || o.name.to_lowercase().contains(&q))
+            .cloned()
+            .collect();
+    }
+
+    fn fk_map(&self) -> HashMap<String, ForeignKeyInfo> {
+        let mut map = HashMap::new();
+        if let Some(st) = &self.structure {
+            for fk in &st.foreign_keys {
+                map.insert(fk.column_name.clone(), fk.clone());
+            }
+        }
+        map
+    }
+
+    fn validate_current_sql(&mut self, state: &Entity<EditorState>, cx: &mut Context<Self>) {
+        if !self.config.driver.is_sql() {
+            self.sql_syntax_errors.clear();
+            return;
+        }
+        let driver = self.config.driver;
+        let sql = state.read(cx).value().to_string();
+        let errs = sql_intel::validate_sql(&sql, driver);
+        self.sql_syntax_errors = errs.clone();
+
+        state.update(cx, |ed, cx| {
+            let rope = ed.text().clone();
+            let diags = sql_intel::to_editor_diagnostics(&errs, &rope);
+            if let Some(diag_set) = ed.diagnostics_mut() {
+                diag_set.reset(&rope);
+                for d in diags {
+                    diag_set.push(d);
+                }
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn refresh_objects(&mut self, cx: &mut Context<Self>) {
+        self.loading_objects = true;
+        self.status_banner = None;
+        let cfg = self.config.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = db::list_objects(cfg).await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_objects = false;
+                match res {
+                    Ok(objs) => {
+                        if let Ok(mut cache) = this.schema_cache.write() {
+                            cache.objects = objs.clone();
+                        }
+                        let first = objs.first().cloned();
+                        this.objects = objs;
+                        this.rebuild_filtered_objects();
+                        if this.selected_object.is_none() {
+                            if let Some(obj) = first {
+                                this.select_object(obj, cx);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        this.status_banner = Some((false, format!("Failed to load objects: {e:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn select_object(&mut self, obj: DbObject, cx: &mut Context<Self>) {
+        self.selected_object = Some(obj);
+        self.page = 0;
+        self.selected_cell = None;
+        self.fk_stack.clear();
+        self.load_structure(cx);
+        self.load_data(cx);
+    }
+
+    pub fn load_data(&mut self, cx: &mut Context<Self>) {
+        let Some(obj) = self.selected_object.clone() else {
+            return;
+        };
+        self.loading_data = true;
+        let cfg = self.config.clone();
+        let where_txt = self.where_input.read(cx).value().trim().to_string();
+        let where_opt = (!where_txt.is_empty()).then_some(where_txt);
+        let limit = self.page_size;
+        let offset = self.page * limit;
+        let obj_name = obj.name.clone();
+        let read_only = self.config.read_only;
+        let weak_self = cx.entity().downgrade();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = db::fetch_rows(cfg, obj, where_opt, None, limit, offset).await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_data = false;
+                let null_color = cx.theme().muted_foreground;
+                let primary_color = cx.theme().primary;
+                let fks = this.fk_map();
+                match res {
+                    Ok(qr) => {
+                        let delegate = ResultTableDelegate::from_result(
+                            &qr,
+                            null_color,
+                            primary_color,
+                            obj_name,
+                            read_only,
+                            true,
+                            this.safe_mode,
+                            fks,
+                            Some(weak_self),
+                        );
+                        this.data_table.update(cx, |table, cx| {
+                            *table.delegate_mut() = delegate;
+                            table.refresh(cx);
+                        });
+                        this.data_result = Some(qr);
+                        this.status_banner = None;
+                    }
+                    Err(e) => {
+                        this.status_banner = Some((false, format!("Query error: {e:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_structure(&mut self, cx: &mut Context<Self>) {
+        let Some(obj) = self.selected_object.clone() else {
+            return;
+        };
+        self.loading_structure = true;
+        let cfg = self.config.clone();
+        let tbl_name = obj.name.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = db::describe_object(cfg, obj).await;
+            let _ = this.update(cx, |this, cx| {
+                this.loading_structure = false;
+                match res {
+                    Ok(st) => {
+                        if let Ok(mut cache) = this.schema_cache.write() {
+                            cache.columns_by_table.insert(tbl_name, st.columns.clone());
+                        }
+                        this.structure = Some(st);
+                        let fks = this.fk_map();
+                        this.data_table.update(cx, |table, cx| {
+                            table.delegate_mut().set_foreign_keys(&fks);
+                            table.refresh(cx);
+                        });
+                    }
+                    Err(e) => {
+                        this.status_banner = Some((false, format!("Describe error: {e:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_foreign_key_sidebar(
+        &mut self,
+        fk: ForeignKeyInfo,
+        value: CellValue,
+        reset_stack: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if reset_stack {
+            self.fk_stack.clear();
+        }
+        self.fk_loading = true;
+        let cfg = self.config.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = db::fetch_linked_row(
+                cfg,
+                fk.target_schema.clone(),
+                fk.target_table.clone(),
+                fk.target_column.clone(),
+                value.clone(),
+            )
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.fk_loading = false;
+                match res {
+                    Ok((structure, qr)) => {
+                        this.fk_stack.push(LinkedRowEntry {
+                            fk,
+                            lookup_value: value,
+                            structure,
+                            row: qr.rows.into_iter().next(),
+                            columns: qr.columns,
+                            error: None,
+                        });
+                    }
+                    Err(e) => {
+                        this.fk_stack.push(LinkedRowEntry {
+                            fk,
+                            lookup_value: value,
+                            structure: TableStructure {
+                                object_name: String::new(),
+                                columns: Vec::new(),
+                                indexes: Vec::new(),
+                                foreign_keys: Vec::new(),
+                            },
+                            row: None,
+                            columns: Vec::new(),
+                            error: Some(format!("{e:#}")),
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_object_in_sql(
+        &mut self,
+        obj: &DbObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = match self.config.driver {
+            DbDriver::Postgres => match &obj.schema {
+                Some(s) if !s.is_empty() => {
+                    format!("SELECT * FROM \"{s}\".\"{}\" LIMIT 100;", obj.name)
+                }
+                _ => format!("SELECT * FROM \"{}\" LIMIT 100;", obj.name),
+            },
+            DbDriver::Sqlite => format!("SELECT * FROM \"{}\" LIMIT 100;", obj.name),
+            DbDriver::MongoDb => format!("db.{}.find({{}})", obj.name),
+            DbDriver::Redis => format!("TYPE \"{}\"", obj.name),
+        };
+        self.mode = WorkspaceMode::Sql;
+        self.sql_editor.update(cx, |ed, cx| {
+            ed.set_value(&sql, window, cx);
+        });
+        self.run_sql_query(cx);
+    }
+
+    pub fn confirm_truncate_object(
+        &mut self,
+        obj: DbObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ent = cx.entity();
+        let name = obj.name.clone();
+        let ent_btn = ent.clone();
+        let obj_btn = obj.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let ent_ok = ent.clone();
+            let obj_ok = obj.clone();
+            let ent_foot = ent_btn.clone();
+            let obj_foot = obj_btn.clone();
+            dialog
+                .title(format!("Truncate '{name}'?"))
+                .w(px(420.))
+                .child(div().text_sm().child(format!(
+                    "This will delete all rows/documents inside '{name}'. This action cannot be undone."
+                )))
+                .on_ok(move |_, _, cx| {
+                    let o = obj_ok.clone();
+                    ent_ok.update(cx, |this, cx| {
+                        this.run_truncate_object(o, cx);
+                    });
+                    true
+                })
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(btn_outline("cancel-truncate-dlg", "Cancel").on_click(
+                            |_, window, cx| {
+                                window.close_dialog(cx);
+                            },
+                        ))
+                        .child(btn_danger("confirm-truncate-dlg", "Truncate").on_click(
+                            move |_, window, cx| {
+                                let o = obj_foot.clone();
+                                ent_foot.update(cx, |this, cx| {
+                                    this.run_truncate_object(o, cx);
+                                });
+                                window.close_dialog(cx);
+                            },
+                        )),
+                )
+        });
+    }
+
+    fn run_truncate_object(&mut self, o: DbObject, cx: &mut Context<Self>) {
+        let cfg = self.config.clone();
+        cx.spawn(async move |this, cx| {
+            let res = db::truncate_object(cfg, o.clone()).await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.status_banner = Some((true, format!("Truncated '{}'.", o.name)));
+                        this.refresh_objects(cx);
+                        this.load_data(cx);
+                    }
+                    Err(e) => {
+                        this.status_banner = Some((false, format!("Truncate failed: {e:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn confirm_drop_object(
+        &mut self,
+        obj: DbObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ent = cx.entity();
+        let name = obj.name.clone();
+        let is_redis = self.config.driver == DbDriver::Redis;
+        let action_word = if is_redis { "Delete Key" } else { "Drop" };
+        let title_str = if is_redis {
+            format!("Delete Redis key '{name}'?")
+        } else {
+            format!("Drop '{name}'?")
+        };
+        let body_str = if is_redis {
+            format!("This will run DEL on key '{name}' and permanently remove it from Redis.")
+        } else {
+            format!("This will permanently DROP '{name}' and all its data.")
+        };
+        let ent_btn = ent.clone();
+        let obj_btn = obj.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let ent_ok = ent.clone();
+            let obj_ok = obj.clone();
+            let ent_foot = ent_btn.clone();
+            let obj_foot = obj_btn.clone();
+            dialog
+                .title(title_str.clone())
+                .w(px(420.))
+                .child(div().text_sm().child(body_str.clone()))
+                .on_ok(move |_, _, cx| {
+                    let o = obj_ok.clone();
+                    ent_ok.update(cx, |this, cx| {
+                        this.run_drop_object(o, cx);
+                    });
+                    true
+                })
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(btn_outline("cancel-drop-dlg", "Cancel").on_click(
+                            |_, window, cx| {
+                                window.close_dialog(cx);
+                            },
+                        ))
+                        .child(btn_danger("confirm-drop-dlg", action_word).on_click(
+                            move |_, window, cx| {
+                                let o = obj_foot.clone();
+                                ent_foot.update(cx, |this, cx| {
+                                    this.run_drop_object(o, cx);
+                                });
+                                window.close_dialog(cx);
+                            },
+                        )),
+                )
+        });
+    }
+
+    fn run_drop_object(&mut self, o: DbObject, cx: &mut Context<Self>) {
+        let cfg = self.config.clone();
+        cx.spawn(async move |this, cx| {
+            let res = db::drop_object(cfg, o.clone()).await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        if this.selected_object.as_ref().is_some_and(|s| s.name == o.name) {
+                            this.selected_object = None;
+                        }
+                        this.status_banner = Some((true, format!("Dropped '{}'.", o.name)));
+                        this.refresh_objects(cx);
+                    }
+                    Err(e) => {
+                        this.status_banner = Some((false, format!("Drop failed: {e:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_table_action(
+        &mut self,
+        action: TableRowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TableRowAction::FilterByCell(row_ix, col_ix) => {
+                let active_res = match self.mode {
+                    WorkspaceMode::Sql => self.sql_result.as_ref(),
+                    _ => self.data_result.as_ref(),
+                };
+                if let Some(res) = active_res {
+                    if let (Some(col), Some(cell)) = (
+                        res.columns.get(col_ix),
+                        res.rows.get(row_ix).and_then(|r| r.get(col_ix)),
+                    ) {
+                        let filter_str = if self.config.driver == DbDriver::MongoDb {
+                            format!("{{\"{}\": \"{}\"}}", col, cell.display())
+                        } else if cell.is_null() {
+                            format!("\"{col}\" IS NULL")
+                        } else {
+                            format!("\"{col}\" = {}", cell.as_sql_literal())
+                        };
+                        self.mode = WorkspaceMode::Data;
+                        self.page = 0;
+                        self.where_input
+                            .update(cx, |s, cx| s.set_value(&filter_str, window, cx));
+                        self.load_data(cx);
+                    }
+                }
+            }
+            TableRowAction::FollowForeignKey(fk, val) => {
+                self.open_foreign_key_sidebar(fk, val, true, cx);
+            }
+            TableRowAction::SetCellNull(row_ix, col_ix) => {
+                self.selected_cell = Some((row_ix, col_ix));
+                self.save_selected_cell(true, cx);
+            }
+            TableRowAction::DeleteRow(row_ix) => {
+                self.selected_cell = Some((row_ix, 0));
+                self.delete_selected_row(cx);
+            }
+        }
+    }
+
+    pub fn run_sql_query(&mut self, cx: &mut Context<Self>) {
+        let query = self.sql_editor.read(cx).value().to_string();
+        if query.trim().is_empty() {
+            return;
+        }
+        self.running_sql = true;
+        self.status_banner = None;
+        let cfg = self.config.clone();
+        let conn_name = cfg.name.clone();
+        let query_clone = query.clone();
+        let weak_self = cx.entity().downgrade();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = db::execute_query(cfg, query_clone.clone(), false, Some(2000)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.running_sql = false;
+                let null_color = cx.theme().muted_foreground;
+                let primary_color = cx.theme().primary;
+                match res {
+                    Ok(qr) => {
+                        this.query_history.insert(
+                            0,
+                            QueryHistoryEntry {
+                                timestamp: chrono::Utc::now(),
+                                connection_name: conn_name,
+                                query: query_clone,
+                                elapsed_ms: qr.elapsed_ms,
+                                success: true,
+                            },
+                        );
+                        if this.query_history.len() > 50 {
+                            this.query_history.truncate(50);
+                        }
+                        let msg = qr.message.clone().unwrap_or_else(|| {
+                            format!("{} row(s) in {} ms", qr.rows.len(), qr.elapsed_ms)
+                        });
+                        let delegate = ResultTableDelegate::from_result(
+                            &qr,
+                            null_color,
+                            primary_color,
+                            String::new(),
+                            true,
+                            false,
+                            this.safe_mode,
+                            HashMap::new(),
+                            Some(weak_self),
+                        );
+                        this.sql_table.update(cx, |table, cx| {
+                            *table.delegate_mut() = delegate;
+                            table.refresh(cx);
+                        });
+                        this.sql_result = Some(qr);
+                        this.status_banner = Some((true, msg));
+                    }
+                    Err(e) => {
+                        this.query_history.insert(
+                            0,
+                            QueryHistoryEntry {
+                                timestamp: chrono::Utc::now(),
+                                connection_name: conn_name,
+                                query: query_clone,
+                                elapsed_ms: 0,
+                                success: false,
+                            },
+                        );
+                        this.status_banner = Some((false, format!("{e:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_explain_query(&mut self, cx: &mut Context<Self>) {
+        if !self.config.driver.is_sql() {
+            return;
+        }
+        let raw = self.sql_editor.read(cx).value().to_string();
+        let trimmed = raw.trim().trim_end_matches(';').trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let explain_sql = match self.config.driver {
+            DbDriver::Postgres => format!("EXPLAIN (COSTS true, FORMAT TEXT) {trimmed};"),
+            DbDriver::Sqlite => format!("EXPLAIN QUERY PLAN {trimmed};"),
+            _ => return,
+        };
+        self.running_sql = true;
+        self.status_banner = None;
+        let cfg = self.config.clone();
+        let weak_self = cx.entity().downgrade();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = db::execute_query(cfg, explain_sql, false, Some(2000)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.running_sql = false;
+                let null_color = cx.theme().muted_foreground;
+                let primary_color = cx.theme().primary;
+                match res {
+                    Ok(qr) => {
+                        let msg = format!(
+                            "Query plan ({} step(s)) in {} ms",
+                            qr.rows.len(),
+                            qr.elapsed_ms
+                        );
+                        let delegate = ResultTableDelegate::from_result(
+                            &qr,
+                            null_color,
+                            primary_color,
+                            String::new(),
+                            true,
+                            false,
+                            this.safe_mode,
+                            HashMap::new(),
+                            Some(weak_self),
+                        );
+                        this.sql_table.update(cx, |table, cx| {
+                            *table.delegate_mut() = delegate;
+                            table.refresh(cx);
+                        });
+                        this.sql_result = Some(qr);
+                        this.status_banner = Some((true, msg));
+                    }
+                    Err(e) => {
+                        this.status_banner = Some((false, format!("Explain failed: {e:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_safe_mode(&mut self, cx: &mut Context<Self>) {
+        self.safe_mode = !self.safe_mode;
+        let sm = self.safe_mode;
+        self.data_table.update(cx, |table, cx| {
+            table.delegate_mut().set_safe_mode(sm);
+            table.refresh(cx);
+        });
+        self.sql_table.update(cx, |table, cx| {
+            table.delegate_mut().set_safe_mode(sm);
+            table.refresh(cx);
+        });
+        self.status_banner = Some((
+            true,
+            if sm {
+                "Safe Mode ON: sensitive columns (password, secret, token, key, ssn...) are masked.".into()
+            } else {
+                "Safe Mode OFF: showing raw cell values.".into()
+            },
+        ));
+        cx.notify();
+    }
+
+    pub fn export_active_result(&mut self, format: &str, cx: &mut Context<Self>) {
+        let res = match self.mode {
+            WorkspaceMode::Sql => self.sql_result.as_ref(),
+            _ => self.data_result.as_ref(),
+        };
+        let Some(raw_qr) = res else {
+            self.status_banner = Some((false, "No rows available to export.".into()));
+            cx.notify();
+            return;
+        };
+        let owned_masked;
+        let qr = if self.safe_mode {
+            let masked_cols: Vec<bool> = raw_qr
+                .columns
+                .iter()
+                .map(|c| codegen::is_sensitive_column(c))
+                .collect();
+            let mut copy = raw_qr.clone();
+            for row in &mut copy.rows {
+                for (i, cell) in row.iter_mut().enumerate() {
+                    if !cell.is_null() && masked_cols.get(i).copied().unwrap_or(false) {
+                        *cell = CellValue::Text("********".into());
+                    }
+                }
+            }
+            owned_masked = copy;
+            &owned_masked
+        } else {
+            raw_qr
+        };
+        let table_name = self
+            .selected_object
+            .as_ref()
+            .map(|o| o.name.as_str())
+            .unwrap_or("query_result");
+        let (content, ext) = match format {
+            "json" => (codegen::export_result_json(qr), "json"),
+            "sql" => (codegen::export_result_sql_inserts(qr, table_name), "sql"),
+            _ => (codegen::export_result_csv(qr), "csv"),
+        };
+
+        cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
+
+        let safe_name: String = table_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let base_dir = dirs::download_dir().or_else(dirs::home_dir);
+        let msg = if let Some(dir) = base_dir {
+            let path = dir.join(format!("rstablegui_{safe_name}_{ts}.{ext}"));
+            match std::fs::write(&path, &content) {
+                Ok(()) => format!(
+                    "Exported {} row(s) as {} to {} and copied to clipboard.",
+                    qr.rows.len(),
+                    ext.to_uppercase(),
+                    path.display()
+                ),
+                Err(_) => format!(
+                    "Copied {} row(s) as {} to clipboard.",
+                    qr.rows.len(),
+                    ext.to_uppercase()
+                ),
+            }
+        } else {
+            format!(
+                "Copied {} row(s) as {} to clipboard.",
+                qr.rows.len(),
+                ext.to_uppercase()
+            )
+        };
+        self.status_banner = Some((true, msg));
+        cx.notify();
+    }
+
+    fn save_selected_cell(&mut self, set_null: bool, cx: &mut Context<Self>) {
+        let Some((row_ix, col_ix)) = self.selected_cell else {
+            return;
+        };
+        let Some(obj) = self.selected_object.clone() else {
+            return;
+        };
+        let Some(res) = self.data_result.as_ref() else {
+            return;
+        };
+        let Some(target_col) = res.columns.get(col_ix).cloned() else {
+            return;
+        };
+
+        let pk_col = self
+            .structure
+            .as_ref()
+            .and_then(|s| s.columns.iter().find(|c| c.is_primary_key).map(|c| c.name.clone()))
+            .or_else(|| res.columns.first().cloned())
+            .unwrap_or_default();
+        let pk_col_ix = res.columns.iter().position(|c| c == &pk_col).unwrap_or(0);
+        let Some(pk_val) = res.rows.get(row_ix).and_then(|r| r.get(pk_col_ix)).cloned() else {
+            self.status_banner = Some((false, "Cannot identify primary key for row update".into()));
+            cx.notify();
+            return;
+        };
+
+        let new_val = if set_null {
+            None
+        } else {
+            Some(self.cell_editor_input.read(cx).value().to_string())
+        };
+
+        let cfg = self.config.clone();
+        cx.spawn(async move |this, cx| {
+            let update_res = db::update_cell(cfg, obj, pk_col, pk_val, target_col, new_val).await;
+            let _ = this.update(cx, |this, cx| {
+                match update_res {
+                    Ok(()) => {
+                        this.status_banner = Some((true, "Cell updated.".into()));
+                        this.load_data(cx);
+                    }
+                    Err(e) => {
+                        this.status_banner = Some((false, format!("Update failed: {e:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delete_selected_row(&mut self, cx: &mut Context<Self>) {
+        let Some((row_ix, _)) = self.selected_cell else {
+            return;
+        };
+        let Some(obj) = self.selected_object.clone() else {
+            return;
+        };
+        let Some(res) = self.data_result.as_ref() else {
+            return;
+        };
+        let pk_col = self
+            .structure
+            .as_ref()
+            .and_then(|s| s.columns.iter().find(|c| c.is_primary_key).map(|c| c.name.clone()))
+            .or_else(|| res.columns.first().cloned())
+            .unwrap_or_default();
+        let pk_col_ix = res.columns.iter().position(|c| c == &pk_col).unwrap_or(0);
+        let Some(pk_val) = res.rows.get(row_ix).and_then(|r| r.get(pk_col_ix)).cloned() else {
+            return;
+        };
+
+        let cfg = self.config.clone();
+        cx.spawn(async move |this, cx| {
+            let del_res = db::delete_row(cfg, obj, pk_col, pk_val).await;
+            let _ = this.update(cx, |this, cx| {
+                match del_res {
+                    Ok(()) => {
+                        this.selected_cell = None;
+                        this.status_banner = Some((true, "Row deleted.".into()));
+                        this.load_data(cx);
+                    }
+                    Err(e) => {
+                        this.status_banner = Some((false, format!("Delete failed: {e:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn sync_codegen_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = self.structure.as_ref() else {
+            return;
+        };
+        if st.columns.is_empty() {
+            return;
+        }
+        let key = Some((st.object_name.clone(), self.codegen_lang, st.columns.len()));
+        if self.codegen_cache_key == key {
+            return;
+        }
+        self.codegen_cache_key = key;
+        let code = codegen::generate_code(st, self.codegen_lang);
+        let lang_id = self.codegen_lang.highlighter_id();
+        self.codegen_editor.update(cx, |ed, cx| {
+            ed.set_highlighter(lang_id, cx);
+            ed.set_value(&code, window, cx);
+        });
+    }
+
+    pub fn generate_seed_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(obj), Some(st)) = (self.selected_object.clone(), self.structure.clone()) else {
+            return;
+        };
+        let cfg = self.config.clone();
+        self.status_banner = Some((true, "Generating schema-aware seed SQL...".into()));
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = db::generate_seed_sql(cfg, obj, st, 5).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(sql) => {
+                        this.mode = WorkspaceMode::Sql;
+                        this.sql_editor.update(cx, |ed, cx| {
+                            ed.set_value(&sql, window, cx);
+                        });
+                        this.status_banner = Some((
+                            true,
+                            "Generated schema-aware INSERT rows using live constraints & parent keys.".into(),
+                        ));
+                    }
+                    Err(e) => {
+                        this.status_banner = Some((false, format!("Seed SQL failed: {e:#}")));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for ConnectionWorkspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.mode == WorkspaceMode::Structure {
+            self.sync_codegen_editor(window, cx);
+        }
+        let theme = cx.theme().colors;
+        let mono_font = cx.theme().mono_font_family.clone();
+        let self_entity = cx.entity();
+        let obj_count = self.filtered_objects.len();
+
+        // Virtualized 120-FPS uniform_list with full-width rows
+        let object_list = uniform_list(
+            "workspace-objects-list",
+            obj_count,
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let theme = cx.theme();
+                let accent = parse_hex_hsla(&this.config.color);
+                let ent = cx.entity();
+                range
+                    .map(|idx| {
+                        let obj = &this.filtered_objects[idx];
+                        let selected = this
+                            .selected_object
+                            .as_ref()
+                            .is_some_and(|s| s.name == obj.name && s.schema == obj.schema);
+                        let badge = match obj.kind.as_str() {
+                            "view" => "V",
+                            "collection" => "C",
+                            "string" | "hash" | "list" | "set" | "zset" => "K",
+                            _ => "T",
+                        };
+                        let label = match &obj.schema {
+                            Some(s) if s != "public" && s != "main" && !s.starts_with("db") => {
+                                format!("{s}.{}", obj.name)
+                            }
+                            _ => obj.name.clone(),
+                        };
+                        let count_label = obj
+                            .row_estimate
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| obj.kind.clone());
+
+                        let obj_click = obj.clone();
+                        let obj_menu = obj.clone();
+                        let ent_menu = ent.clone();
+                        let read_only = this.config.read_only;
+                        let is_redis_menu = this.config.driver == DbDriver::Redis;
+
+                        // Full-width outer wrapper guarantees uniform_list rows span 100% width
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py(px(1.))
+                            .child(
+                                div()
+                                    .id(("db-obj", idx))
+                                    .w_full()
+                                    .h(px(30.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .bg(if selected {
+                                        accent.opacity(0.18)
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        accent.opacity(0.45)
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .hover(|s| {
+                                        if selected {
+                                            s
+                                        } else {
+                                            s.bg(theme.sidebar_accent.opacity(0.75))
+                                        }
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_object(obj_click.clone(), cx);
+                                    }))
+                                    .context_menu(move |menu, _window, _cx| {
+                                        let o1 = obj_menu.clone();
+                                        let o2 = obj_menu.clone();
+                                        let o3 = obj_menu.clone();
+                                        let o4 = obj_menu.clone();
+                                        let o5 = obj_menu.clone();
+                                        let o6 = obj_menu.clone();
+                                        let e1 = ent_menu.clone();
+                                        let e2 = ent_menu.clone();
+                                        let e3 = ent_menu.clone();
+                                        let e5 = ent_menu.clone();
+                                        let e6 = ent_menu.clone();
+
+                                        let mut m = menu
+                                            .item(
+                                                PopupMenuItem::new("Open Data")
+                                                    .icon(IconName::FolderOpen)
+                                                    .on_click(move |_, _, cx| {
+                                                        e1.update(cx, |this, cx| {
+                                                            this.mode = WorkspaceMode::Data;
+                                                            this.select_object(o1.clone(), cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Inspect Structure").on_click(
+                                                    move |_, _, cx| {
+                                                        e2.update(cx, |this, cx| {
+                                                            this.mode = WorkspaceMode::Structure;
+                                                            this.select_object(o2.clone(), cx);
+                                                        });
+                                                    },
+                                                ),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Query in SQL Editor")
+                                                    .icon(IconName::SquareTerminal)
+                                                    .on_click(move |_, window, cx| {
+                                                        e3.update(cx, |this, cx| {
+                                                            this.open_object_in_sql(
+                                                                &o3, window, cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("Copy Name")
+                                                    .icon(IconName::Copy)
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                o4.name.clone(),
+                                                            ),
+                                                        );
+                                                    }),
+                                            );
+
+                                        if !read_only {
+                                            if !is_redis_menu {
+                                                m = m.separator().item(
+                                                    PopupMenuItem::new("Truncate...")
+                                                        .danger()
+                                                        .on_click(move |_, window, cx| {
+                                                            e5.update(cx, |this, cx| {
+                                                                this.confirm_truncate_object(
+                                                                    o5.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                );
+                                            } else {
+                                                m = m.separator();
+                                            }
+                                            m = m.item(
+                                                PopupMenuItem::new(if is_redis_menu {
+                                                    "Delete Key..."
+                                                } else {
+                                                    "Drop..."
+                                                })
+                                                .icon(IconName::Delete)
+                                                .danger()
+                                                .on_click(move |_, window, cx| {
+                                                    e6.update(cx, |this, cx| {
+                                                        this.confirm_drop_object(
+                                                            o6.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            );
+                                        }
+                                        m
+                                    })
+                                    .child(
+                                        div().w(px(3.)).h_full().bg(if selected {
+                                            accent
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .px_2()
+                                            .gap_2()
+                                            .items_center()
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w(px(18.))
+                                                    .h(px(18.))
+                                                    .rounded(px(4.))
+                                                    .bg(accent.opacity(if selected {
+                                                        0.35
+                                                    } else {
+                                                        0.18
+                                                    }))
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(accent)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(badge),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_xs()
+                                                    .font_weight(if selected {
+                                                        gpui_kit::FontWeight::SEMIBOLD
+                                                    } else {
+                                                        gpui_kit::FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if selected {
+                                                        theme.foreground
+                                                    } else {
+                                                        theme.sidebar_foreground
+                                                    })
+                                                    .truncate()
+                                                    .child(label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(count_label),
+                                            ),
+                                    ),
+                            )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full();
+
+        let toolbar = h_flex()
+            .px_4()
+            .py_2p5()
+            .gap_3()
+            .items_center()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .child(
+                segmented_bar(cx)
+                    .child(
+                        segmented_tab("mode-data", "Data", self.mode == WorkspaceMode::Data)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mode = WorkspaceMode::Data;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        segmented_tab(
+                            "mode-structure",
+                            "Structure",
+                            self.mode == WorkspaceMode::Structure,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mode = WorkspaceMode::Structure;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        segmented_tab(
+                            "mode-sql",
+                            if self.config.driver.is_sql() {
+                                "SQL"
+                            } else {
+                                "Query"
+                            },
+                            self.mode == WorkspaceMode::Sql,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mode = WorkspaceMode::Sql;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .when(self.mode == WorkspaceMode::Data, |this| {
+                let row_count = self.data_result.as_ref().map(|r| r.rows.len()).unwrap_or(0);
+                this.child(div().flex_1().child(Input::new(&self.where_input)))
+                    .child(
+                        btn_outline("apply-where-btn", "Filter").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.page = 0;
+                                this.load_data(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        btn_icon("prev-page-btn", AssetIcon::ChevronLeft)
+                            .disabled(self.page == 0)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.page > 0 {
+                                    this.page -= 1;
+                                    this.load_data(cx);
+                                }
+                            })),
+                    )
+                    .child(shadcn_badge(
+                        format!("Pg {} · {row_count} rows", self.page + 1),
+                        BadgeTone::Neutral,
+                        cx,
+                    ))
+                    .child(
+                        btn_icon("next-page-btn", AssetIcon::ChevronRight)
+                            .disabled(row_count < self.page_size)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.page += 1;
+                                this.load_data(cx);
+                            })),
+                    )
+                    .when(self.selected_cell.is_some() && !self.config.read_only, |b| {
+                        b.child(
+                            btn_danger("delete-row-btn", "Delete Row").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.delete_selected_row(cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when(row_count > 0, |b| {
+                        let ent_exp = self_entity.clone();
+                        b.child(
+                            btn_outline("export-data-menu-btn", "Export")
+                                .icon(AssetIcon::ExternalLink)
+                                .dropdown_menu(move |menu, _, _| {
+                                    let e1 = ent_exp.clone();
+                                    let e2 = ent_exp.clone();
+                                    let e3 = ent_exp.clone();
+                                    menu.item(PopupMenuItem::new("Export CSV").on_click(
+                                        move |_, _, cx| {
+                                            e1.update(cx, |this, cx| {
+                                                this.export_active_result("csv", cx);
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Export JSON").on_click(
+                                        move |_, _, cx| {
+                                            e2.update(cx, |this, cx| {
+                                                this.export_active_result("json", cx);
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Export SQL INSERTs").on_click(
+                                        move |_, _, cx| {
+                                            e3.update(cx, |this, cx| {
+                                                this.export_active_result("sql", cx);
+                                            });
+                                        },
+                                    ))
+                                }),
+                        )
+                    })
+                    .child(
+                        btn_outline(
+                            "safe-mode-data-btn",
+                            if self.safe_mode { "PII Masked" } else { "Mask PII" },
+                        )
+                        .icon(if self.safe_mode {
+                            AssetIcon::EyeOff
+                        } else {
+                            AssetIcon::Eye
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_safe_mode(cx);
+                        })),
+                    )
+                    .child(
+                        btn_icon("refresh-data-btn", AssetIcon::RefreshCw).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.load_data(cx);
+                            },
+                        )),
+                    )
+            })
+            .when(self.mode == WorkspaceMode::Sql, |this| {
+                let err_count = self.sql_syntax_errors.len();
+                let has_sql_rows = self
+                    .sql_result
+                    .as_ref()
+                    .is_some_and(|r| !r.columns.is_empty());
+                this.child(
+                    btn_primary(
+                        "run-sql-btn",
+                        if self.running_sql {
+                            "Running..."
+                        } else {
+                            "Run (Ctrl+Enter)"
+                        },
+                    )
+                    .icon(AssetIcon::Play)
+                    .disabled(self.running_sql)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.run_sql_query(cx);
+                    })),
+                )
+                .when(self.config.driver.is_sql(), |b| {
+                    b.child(btn_outline("explain-sql-btn", "Explain").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.run_explain_query(cx);
+                        },
+                    )))
+                    .child(btn_outline("format-sql-btn", "Format").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            let formatted =
+                                sql_intel::format_sql_basic(&this.sql_editor.read(cx).value());
+                            this.sql_editor
+                                .update(cx, |ed, cx| ed.set_value(&formatted, window, cx));
+                        },
+                    )))
+                })
+                .when(has_sql_rows, |b| {
+                    let ent_exp = self_entity.clone();
+                    b.child(
+                        btn_outline("export-sql-menu-btn", "Export")
+                            .icon(AssetIcon::ExternalLink)
+                            .dropdown_menu(move |menu, _, _| {
+                                let e1 = ent_exp.clone();
+                                let e2 = ent_exp.clone();
+                                let e3 = ent_exp.clone();
+                                menu.item(PopupMenuItem::new("Export CSV").on_click(
+                                    move |_, _, cx| {
+                                        e1.update(cx, |this, cx| {
+                                            this.export_active_result("csv", cx);
+                                        });
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("Export JSON").on_click(
+                                    move |_, _, cx| {
+                                        e2.update(cx, |this, cx| {
+                                            this.export_active_result("json", cx);
+                                        });
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("Export SQL INSERTs").on_click(
+                                    move |_, _, cx| {
+                                        e3.update(cx, |this, cx| {
+                                            this.export_active_result("sql", cx);
+                                        });
+                                    },
+                                ))
+                            }),
+                    )
+                })
+                .child(btn_outline("clear-sql-btn", "Clear").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.sql_editor
+                            .update(cx, |ed, cx| ed.set_value("", window, cx));
+                    },
+                )))
+                .child(
+                    btn_outline(
+                        "history-sql-btn",
+                        format!("History ({})", self.query_history.len()),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_history = !this.show_history;
+                        cx.notify();
+                    })),
+                )
+                .when(self.config.driver.is_sql(), |b| {
+                    b.child(div().ml_auto().child(if err_count == 0 {
+                        shadcn_badge(
+                            "SQL Valid · Autocomplete Active",
+                            BadgeTone::Success,
+                            cx,
+                        )
+                    } else {
+                        shadcn_badge(
+                            format!(
+                                "Syntax Ln {}: {}",
+                                self.sql_syntax_errors[0].line + 1,
+                                self.sql_syntax_errors[0].message
+                            ),
+                            BadgeTone::Danger,
+                            cx,
+                        )
+                    }))
+                })
+            });
+
+        // Foreign Key Linked-Record Right Sidebar
+        let fk_sidebar = self.fk_stack.last().cloned().map(|entry| {
+            let can_back = self.fk_stack.len() > 1;
+            let fk_copy = entry.fk.clone();
+            let val_copy = entry.lookup_value.clone();
+            let nested_fks: HashMap<String, ForeignKeyInfo> = entry
+                .structure
+                .foreign_keys
+                .iter()
+                .map(|f| (f.column_name.clone(), f.clone()))
+                .collect();
+
+            v_flex()
+                .w(px(360.))
+                .h_full()
+                .bg(theme.sidebar)
+                .border_l_1()
+                .border_color(theme.border)
+                .child(
+                    // Sidebar header
+                    h_flex()
+                        .px_4()
+                        .py_3()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .when(can_back, |this| {
+                                    this.child(
+                                        btn_icon("fk-back-btn", AssetIcon::ArrowLeft)
+                                            .xs()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.fk_stack.pop();
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child(entry.fk.target_table.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "{} = {}",
+                                                    entry.fk.target_column,
+                                                    entry.lookup_value.display()
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .child(
+                                    btn_outline("fk-open-tbl-btn", "Open")
+                                        .xs()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let target_obj = DbObject {
+                                                name: fk_copy.target_table.clone(),
+                                                schema: fk_copy.target_schema.clone(),
+                                                kind: "table".to_string(),
+                                                row_estimate: None,
+                                            };
+                                            let where_str = format!(
+                                                "\"{}\" = {}",
+                                                fk_copy.target_column.replace('"', "\"\""),
+                                                val_copy.as_sql_literal()
+                                            );
+                                            this.where_input.update(cx, |s, cx| {
+                                                s.set_value(&where_str, window, cx);
+                                            });
+                                            this.mode = WorkspaceMode::Data;
+                                            this.select_object(target_obj, cx);
+                                        })),
+                                )
+                                .child(
+                                    btn_icon("fk-close-btn", AssetIcon::Close)
+                                        .xs()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.fk_stack.clear();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(
+                    div().flex_1().overflow_y_scrollbar().p_4().child(
+                        if let Some(err) = entry.error {
+                            status_banner(false, err, cx).into_any_element()
+                        } else if let Some(row) = entry.row {
+                            v_flex()
+                                .gap_2p5()
+                                .children(entry.columns.into_iter().enumerate().map(|(i, col)| {
+                                    let val = row.get(i).cloned().unwrap_or(CellValue::Null);
+                                    let val_str = val.display();
+                                    let is_null = val.is_null();
+                                    let nested_fk = if !is_null {
+                                        nested_fks.get(&col).cloned()
+                                    } else {
+                                        None
+                                    };
+                                    let val_for_copy = val_str.clone();
+
+                                    v_flex()
+                                        .p_3()
+                                        .gap_1()
+                                        .rounded(px(4.))
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(col.clone()),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .when_some(nested_fk, |this, nfk| {
+                                                            let v_jmp = val.clone();
+                                                            this.child(
+                                                                btn_outline(
+                                                                    ("fk-nested", i),
+                                                                    nfk.target_table.clone(),
+                                                                )
+                                                                .xs()
+                                                                .icon(AssetIcon::ExternalLink)
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.open_foreign_key_sidebar(
+                                                                            nfk.clone(),
+                                                                            v_jmp.clone(),
+                                                                            false,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            btn_icon(
+                                                                ("fk-cp", i),
+                                                                AssetIcon::Copy,
+                                                            )
+                                                            .xs()
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        val_for_copy.clone(),
+                                                                    ),
+                                                                );
+                                                            }),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_family(mono_font.clone())
+                                                .when(is_null, |this| {
+                                                    this.text_color(theme.muted_foreground).italic()
+                                                })
+                                                .child(val_str),
+                                        )
+                                }))
+                                .into_any_element()
+                        } else {
+                            empty_state(
+                                AssetIcon::Search,
+                                "Record Not Found",
+                                "No matching row exists in the target table.",
+                                cx,
+                            )
+                            .into_any_element()
+                        },
+                    ),
+                )
+        });
+
+        let ent_sql_menu = self_entity.clone();
+
+        let main_body = match self.mode {
+            WorkspaceMode::Data => h_flex()
+                .flex_1()
+                .size_full()
+                .overflow_hidden()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(DataTable::new(&self.data_table).stripe(true).small()),
+                        )
+                        .when_some(self.selected_cell, |this, (r, c)| {
+                            let col_name = self
+                                .data_result
+                                .as_ref()
+                                .and_then(|res| res.columns.get(c))
+                                .cloned()
+                                .unwrap_or_else(|| format!("col {c}"));
+                            let fk_opt = self.fk_map().get(&col_name).cloned();
+                            let cell_val = self
+                                .data_result
+                                .as_ref()
+                                .and_then(|res| res.rows.get(r))
+                                .and_then(|row| row.get(c))
+                                .cloned()
+                                .unwrap_or(CellValue::Null);
+
+                            this.child(
+                                h_flex()
+                                    .px_4()
+                                    .py_2p5()
+                                    .gap_3()
+                                    .items_center()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .bg(theme.sidebar)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child(format!("R{}: {col_name}", r + 1)),
+                                    )
+                                    .when_some(fk_opt, |b, fk| {
+                                        let v = cell_val.clone();
+                                        if v.is_null() {
+                                            b
+                                        } else {
+                                            b.child(
+                                                btn_outline(
+                                                    "inspect-fk-cell-btn",
+                                                    format!("→ {}", fk.target_table),
+                                                )
+                                                .sm()
+                                                .icon(AssetIcon::ExternalLink)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_foreign_key_sidebar(
+                                                        fk.clone(),
+                                                        v.clone(),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                })),
+                                            )
+                                        }
+                                    })
+                                    .child(div().flex_1().child(Input::new(&self.cell_editor_input)))
+                                    .when(!self.config.read_only, |b| {
+                                        b.child(
+                                            btn_primary("save-cell-btn", "Update Cell").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.save_selected_cell(false, cx);
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            btn_outline("null-cell-btn", "Set NULL").on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.save_selected_cell(true, cx);
+                                                }),
+                                            ),
+                                        )
+                                    }),
+                            )
+                        }),
+                )
+                .when_some(fk_sidebar, |this, panel| this.child(panel))
+                .into_any_element(),
+
+            WorkspaceMode::Structure => {
+                let content = match &self.structure {
+                    Some(st) => v_flex()
+                        .p_6()
+                        .gap_6()
+                        .child(
+                            ui_card(cx)
+                                .child(card_header(
+                                    format!("Columns — {}", st.object_name),
+                                    Some(format!("{} columns", st.columns.len()).into()),
+                                    None,
+                                    cx,
+                                ))
+                                .child(
+                                    v_flex()
+                                        .child(
+                                            h_flex()
+                                                .px_3()
+                                                .py_2()
+                                                .bg(theme.table_head)
+                                                .border_b_1()
+                                                .border_color(theme.border)
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child(div().w(px(200.)).child("Column"))
+                                                .child(div().w(px(180.)).child("Type"))
+                                                .child(div().w(px(90.)).child("Nullable"))
+                                                .child(div().w(px(70.)).child("PK"))
+                                                .child(div().flex_1().child("Default")),
+                                        )
+                                        .children(st.columns.iter().enumerate().map(|(i, col)| {
+                                            h_flex()
+                                                .px_3()
+                                                .py_2()
+                                                .bg(if i % 2 == 1 {
+                                                    theme.table_even
+                                                } else {
+                                                    theme.table
+                                                })
+                                                .hover(|s| s.bg(theme.table_hover))
+                                                .border_b_1()
+                                                .border_color(theme.table_row_border)
+                                                .text_xs()
+                                                .font_family(mono_font.clone())
+                                                .child(div().w(px(200.)).child(col.name.clone()))
+                                                .child(
+                                                    div()
+                                                        .w(px(180.))
+                                                        .text_color(theme.primary)
+                                                        .child(col.data_type.clone()),
+                                                )
+                                                .child(
+                                                    div().w(px(90.)).child(if col.nullable {
+                                                        "YES"
+                                                    } else {
+                                                        "NO"
+                                                    }),
+                                                )
+                                                .child(div().w(px(70.)).child(
+                                                    if col.is_primary_key { "PK" } else { "" },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(
+                                                            col.default_value
+                                                                .clone()
+                                                                .unwrap_or_else(|| "—".into()),
+                                                        ),
+                                                )
+                                        })),
+                                ),
+                        )
+                        .when(!st.foreign_keys.is_empty(), |this| {
+                            this.child(
+                                ui_card(cx)
+                                    .child(card_header(
+                                        "Foreign Keys",
+                                        Some(
+                                            format!("{} relations", st.foreign_keys.len()).into(),
+                                        ),
+                                        None,
+                                        cx,
+                                    ))
+                                    .child(v_flex().children(st.foreign_keys.iter().enumerate().map(
+                                        |(i, fk)| {
+                                            h_flex()
+                                                .px_3()
+                                                .py_2()
+                                                .gap_3()
+                                                .bg(if i % 2 == 1 {
+                                                    theme.table_even
+                                                } else {
+                                                    theme.table
+                                                })
+                                                .text_xs()
+                                                .font_family(mono_font.clone())
+                                                .child(
+                                                    div()
+                                                        .w(px(200.))
+                                                        .child(fk.column_name.clone()),
+                                                )
+                                                .child(
+                                                    div().text_color(theme.primary).child(
+                                                        format!(
+                                                            "→ {}.{}",
+                                                            fk.target_table, fk.target_column
+                                                        ),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .ml_auto()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(fk.constraint_name.clone()),
+                                                )
+                                        },
+                                    ))),
+                            )
+                        })
+                        .when(!st.indexes.is_empty(), |this| {
+                            this.child(
+                                ui_card(cx)
+                                    .child(card_header(
+                                        "Indexes",
+                                        Some(format!("{} indexes", st.indexes.len()).into()),
+                                        None,
+                                        cx,
+                                    ))
+                                    .child(v_flex().children(st.indexes.iter().enumerate().map(
+                                        |(i, idx)| {
+                                            h_flex()
+                                                .px_3()
+                                                .py_2()
+                                                .gap_3()
+                                                .bg(if i % 2 == 1 {
+                                                    theme.table_even
+                                                } else {
+                                                    theme.table
+                                                })
+                                                .hover(|s| s.bg(theme.table_hover))
+                                                .text_xs()
+                                                .child(div().w(px(220.)).child(idx.name.clone()))
+                                                .child(div().w(px(80.)).child(if idx.is_unique {
+                                                    "UNIQUE"
+                                                } else {
+                                                    "INDEX"
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .font_family(mono_font.clone())
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(idx.columns.clone()),
+                                                )
+                                        },
+                                    ))),
+                            )
+                        })
+                        .when(!st.columns.is_empty() && self.config.driver != DbDriver::Redis, |this| {
+                            let findings = codegen::lint_table_structure(st);
+                            let generated = codegen::generate_code(st, self.codegen_lang);
+                            let generated_copy = generated.clone();
+                            let langs = segmented_bar(cx).children(CodegenLang::ALL.into_iter().map(
+                                |lang| {
+                                    segmented_tab(
+                                        format!("codegen-lang-{}", lang.label()),
+                                        lang.label(),
+                                        self.codegen_lang == lang,
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.codegen_lang = lang;
+                                        this.sync_codegen_editor(window, cx);
+                                        cx.notify();
+                                    }))
+                                },
+                            ));
+                            let trailing = h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(langs)
+                                .when(self.config.driver.is_sql(), |b| {
+                                    b.child(
+                                        btn_outline("seed-sql-btn", "Seed SQL")
+                                            .icon(AssetIcon::SquareTerminal)
+                                            .sm()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.generate_seed_sql(window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    btn_outline("copy-codegen-btn", "Copy Code")
+                                        .icon(AssetIcon::Copy)
+                                        .sm()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                generated_copy.clone(),
+                                            ));
+                                            this.status_banner = Some((
+                                                true,
+                                                format!(
+                                                    "Copied {} schema code to clipboard.",
+                                                    this.codegen_lang.label()
+                                                ),
+                                            ));
+                                            cx.notify();
+                                        })),
+                                );
+                            this.when(self.config.driver.is_sql(), |this| {
+                                this.child(
+                                    ui_card(cx)
+                                        .child(card_header(
+                                            "Schema Health Advisor",
+                                            Some("Instant static analysis for primary keys & FK index coverage".into()),
+                                            Some(
+                                                if findings.is_empty() {
+                                                    shadcn_badge("Healthy · 0 Warnings", BadgeTone::Success, cx)
+                                                } else {
+                                                    shadcn_badge(
+                                                        format!("{} Finding(s)", findings.len()),
+                                                        BadgeTone::Warning,
+                                                        cx,
+                                                    )
+                                                }
+                                                .into_any_element(),
+                                            ),
+                                            cx,
+                                        ))
+                                        .child(
+                                            v_flex()
+                                                .p_3()
+                                                .gap_2()
+                                                .when(findings.is_empty(), |b| {
+                                                    b.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child("Primary key and foreign-key index coverage look solid."),
+                                                    )
+                                                })
+                                                .children(findings.into_iter().enumerate().map(|(fi, f)| {
+                                                    let tone = match f.severity {
+                                                        SchemaHealthSeverity::Warning => BadgeTone::Warning,
+                                                        SchemaHealthSeverity::Info => BadgeTone::Neutral,
+                                                    };
+                                                    h_flex()
+                                                        .p_2p5()
+                                                        .gap_3()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .rounded(px(5.))
+                                                        .bg(theme.tab_bar.opacity(0.5))
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .child(
+                                                            v_flex()
+                                                                .flex_1()
+                                                                .gap_1()
+                                                                .child(
+                                                                    h_flex()
+                                                                        .gap_2()
+                                                                        .items_center()
+                                                                        .child(shadcn_badge(
+                                                                            match f.severity {
+                                                                                SchemaHealthSeverity::Warning => "WARN",
+                                                                                SchemaHealthSeverity::Info => "INFO",
+                                                                            },
+                                                                            tone,
+                                                                            cx,
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                .child(f.title),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(theme.muted_foreground)
+                                                                        .child(f.detail),
+                                                                ),
+                                                        )
+                                                        .when_some(f.fix_sql, |b, fix| {
+                                                            b.child(
+                                                                btn_outline(("copy-fix-sql", fi), "Copy Fix SQL")
+                                                                    .icon(AssetIcon::Copy)
+                                                                    .xs()
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(fix.clone()),
+                                                                        );
+                                                                        this.status_banner = Some((
+                                                                            true,
+                                                                            "Copied remediation SQL to clipboard.".into(),
+                                                                        ));
+                                                                        cx.notify();
+                                                                    })),
+                                                            )
+                                                        })
+                                                })),
+                                        ),
+                                )
+                            })
+                            .child(
+                                ui_card(cx)
+                                    .child(card_header(
+                                        "Schema-to-Code Generator",
+                                        Some("Syntax-highlighted typed models & DDL derived from live table metadata".into()),
+                                        Some(trailing.into_any_element()),
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(320.))
+                                            .p_2()
+                                            .child(
+                                                Editor::new(&self.codegen_editor)
+                                                    .readonly(true)
+                                                    .appearance(false)
+                                                    .bordered(false)
+                                                    .h(px(304.)),
+                                            ),
+                                    ),
+                            )
+                        }),
+                    None => v_flex().p_6().child(empty_state(
+                        AssetIcon::SquareTerminal,
+                        "No Table Selected",
+                        "Select a table, collection, or key on the left to inspect its schema.",
+                        cx,
+                    )),
+                };
+                div().flex_1().overflow_y_scrollbar().child(content).into_any_element()
+            }
+
+            WorkspaceMode::Sql => v_flex()
+                .flex_1()
+                .size_full()
+                .overflow_hidden()
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "enter"
+                        && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
+                    {
+                        this.run_sql_query(cx);
+                    }
+                }))
+                .when(self.show_history, |this| {
+                    this.child(
+                        v_flex()
+                            .max_h(px(160.))
+                            .overflow_y_scrollbar()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .bg(theme.sidebar)
+                            .p_2()
+                            .gap_1()
+                            .children(self.query_history.iter().enumerate().map(|(i, h)| {
+                                let q_clone = h.query.clone();
+                                div()
+                                    .id(("hist-item", i))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.sidebar_accent))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.sql_editor.update(cx, |ed, cx| {
+                                            ed.set_value(&q_clone, window, cx);
+                                        });
+                                        this.show_history = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .text_color(if h.success {
+                                                        gpui_kit::rgb(0x4ade80).into()
+                                                    } else {
+                                                        theme.danger
+                                                    })
+                                                    .child(if h.success { "OK" } else { "ERR" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .font_family(mono_font.clone())
+                                                    .child(h.query.replace('\n', " ")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!("{} ms", h.elapsed_ms)),
+                                            ),
+                                    )
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .id("sql-editor-pane")
+                        .h(px(230.))
+                        .w_full()
+                        .p_3()
+                        .bg(theme.background)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .context_menu(move |menu, _, _| {
+                            let e1 = ent_sql_menu.clone();
+                            let e2 = ent_sql_menu.clone();
+                            let e3 = ent_sql_menu.clone();
+                            menu.item(
+                                PopupMenuItem::new("Run Query (Ctrl+Enter)")
+                                    .icon(IconName::Play)
+                                    .on_click(move |_, _, cx| {
+                                        e1.update(cx, |this, cx| this.run_sql_query(cx));
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Format SQL").on_click(move |_, window, cx| {
+                                    e2.update(cx, |this, cx| {
+                                        let fmt = sql_intel::format_sql_basic(
+                                            &this.sql_editor.read(cx).value(),
+                                        );
+                                        this.sql_editor
+                                            .update(cx, |ed, cx| ed.set_value(&fmt, window, cx));
+                                    });
+                                }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Clear Editor").on_click(
+                                    move |_, window, cx| {
+                                        e3.update(cx, |this, cx| {
+                                            this.sql_editor
+                                                .update(cx, |ed, cx| ed.set_value("", window, cx));
+                                        });
+                                    },
+                                ),
+                            )
+                        })
+                        .child(Editor::new(&self.sql_editor).h(px(206.)).bordered(true)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(DataTable::new(&self.sql_table).stripe(true).small()),
+                )
+                .into_any_element(),
+        };
+
+        h_flex()
+            .size_full()
+            .child(
+                v_flex()
+                    .w(px(265.))
+                    .h_full()
+                    .bg(theme.sidebar)
+                    .border_r_1()
+                    .border_color(theme.sidebar_border)
+                    .child(
+                        h_flex()
+                            .p_3()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(theme.sidebar_border)
+                            .child(div().flex_1().child(Input::new(&self.object_filter_input)))
+                            .child(
+                                btn_icon("refresh-objs", AssetIcon::RefreshCw).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.refresh_objects(cx);
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(div().flex_1().overflow_hidden().child(object_list)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(toolbar)
+                    .when_some(self.status_banner.clone(), |this, (ok, msg)| {
+                        this.child(div().px_3().py_1p5().child(status_banner(ok, msg, cx)))
+                    })
+                    .child(main_body),
+            )
+            .into_any_element()
+    }
+}

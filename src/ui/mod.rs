@@ -1,0 +1,9 @@
+pub mod app;
+pub mod components;
+pub mod connection_manager;
+pub mod first_launch;
+pub mod mcp_view;
+pub mod migration_view;
+pub mod settings_view;
+pub mod theme;
+pub mod workspace;
