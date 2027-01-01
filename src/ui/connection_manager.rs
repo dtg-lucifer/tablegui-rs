@@ -559,6 +559,29 @@ impl ConnectionManagerView {
         .detach();
     }
 
+    pub fn sync_vault(&mut self, vault: VaultData, window: &mut Window, cx: &mut Context<Self>) {
+        self.vault = vault;
+        if let Some(sel) = self.selected_id.clone() {
+            if let Some(updated) = self.vault.connections.iter().find(|c| c.id == sel).cloned() {
+                if !updated.same_endpoint(&self.draft) || updated.name != self.draft.name {
+                    self.load_draft_into_inputs(&updated, window, cx);
+                    return;
+                }
+            } else {
+                self.selected_id = self.vault.connections.first().map(|c| c.id.clone());
+                if let Some(first) = self.vault.connections.first().cloned() {
+                    self.load_draft_into_inputs(&first, window, cx);
+                    return;
+                }
+            }
+        } else if let Some(first) = self.vault.connections.first().cloned() {
+            self.selected_id = Some(first.id.clone());
+            self.load_draft_into_inputs(&first, window, cx);
+            return;
+        }
+        cx.notify();
+    }
+
     fn connect_current(&mut self, cx: &mut Context<Self>) {
         let conn = self.save_current(cx);
         cx.emit(ConnectionManagerEvent::ConnectTo(conn));

@@ -1,6 +1,6 @@
 use crate::crypto::{self, EncryptedVaultFile, UnlockSecret};
 use crate::keybindings;
-use crate::mcp::{self, McpServerHandle, McpSharedState};
+use crate::mcp::{self, McpOpenTabSummary, McpServerHandle, McpSharedState, McpUiCommand, McpUiTarget};
 use crate::models::{AppSettings, ConnectionConfig, VaultData};
 use crate::ui::backup_view::BackupView;
 use crate::ui::components::{
@@ -316,8 +316,25 @@ impl AppShell {
         self.gate_view = None;
         self.vault_header = Some(vault_file.clone());
         self.vault_data = data.clone();
-        self.unlock_secret = secret;
+        self.unlock_secret = secret.clone();
         self.mcp_shared.update_vault(data.clone());
+        self.mcp_shared.enable_persistence(
+            Some((vault_file.clone(), secret)),
+            self.settings.saved_filters.clone(),
+        );
+        let (mcp_ui_tx, mut mcp_ui_rx) = futures::channel::mpsc::unbounded::<McpUiCommand>();
+        self.mcp_shared.set_ui_sender(mcp_ui_tx);
+        cx.spawn_in(window, async move |this, cx| {
+            use futures::StreamExt as _;
+            while let Some(cmd) = mcp_ui_rx.next().await {
+                let Ok(_) = this.update_in(cx, |this, window, cx| {
+                    this.handle_mcp_ui_command(cmd, window, cx);
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
 
         let cm = cx.new(|cx| ConnectionManagerView::new(data.clone(), window, cx));
         let cm_sub = cx.subscribe_in(&cm, window, |this, _, ev, window, cx| match ev {
@@ -403,6 +420,132 @@ impl AppShell {
         self.mcp_view = Some(mcp_v);
         self.settings_view = Some(set_v);
         self.active_page = ActivePage::Connections;
+        self.sync_mcp_ui_snapshot();
+        cx.notify();
+    }
+
+    fn sync_mcp_ui_snapshot(&self) {
+        let active_str = match &self.active_page {
+            ActivePage::Connections => "connections".to_string(),
+            ActivePage::Migration => "migration".to_string(),
+            ActivePage::Backup => "backup".to_string(),
+            ActivePage::Settings => "settings".to_string(),
+            ActivePage::Workspace(tid) => format!("workspace:{tid}"),
+        };
+        let tabs: Vec<McpOpenTabSummary> = self
+            .open_tabs
+            .iter()
+            .map(|t| McpOpenTabSummary {
+                tab_id: t.tab_id.clone(),
+                connection_id: t.connection.id.clone(),
+                connection_name: t.connection.name.clone(),
+                driver: t.connection.driver.display_name().to_string(),
+            })
+            .collect();
+        self.mcp_shared.update_ui_snapshot(active_str, tabs);
+    }
+
+    fn handle_mcp_ui_command(
+        &mut self,
+        cmd: McpUiCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            McpUiCommand::VaultUpdated(new_data) => {
+                self.vault_data = new_data.clone();
+                if let Some(cm) = &self.conn_manager {
+                    cm.update(cx, |c, cx| c.sync_vault(new_data.clone(), window, cx));
+                }
+                if let Some(mig) = &self.migration_view {
+                    mig.update(cx, |m, cx| m.update_connections(new_data.connections.clone(), cx));
+                }
+                if let Some(bkp) = &self.backup_view {
+                    bkp.update(cx, |b, cx| b.update_connections(new_data.connections.clone(), cx));
+                }
+                if let Some(mv) = &self.mcp_view {
+                    let running = self.mcp_handle.is_some();
+                    mv.update(cx, |v, cx| {
+                        v.sync_state(new_data.connections.clone(), running, None, cx);
+                    });
+                }
+                if let Ok(new_header) = crypto::read_vault_header() {
+                    self.vault_header = Some(new_header.clone());
+                    if let Some(sv) = &self.settings_view {
+                        sv.update(cx, |v, cx| v.refresh_vault_header(Some(new_header), cx));
+                    }
+                }
+            }
+            McpUiCommand::FiltersUpdated(filters) => {
+                self.settings.saved_filters = filters.clone();
+                for tab in &self.open_tabs {
+                    tab.workspace.update(cx, |w, cx| {
+                        w.saved_filters = filters.clone();
+                        cx.notify();
+                    });
+                }
+            }
+            McpUiCommand::Navigate(target) => match target {
+                McpUiTarget::Connections => self.active_page = ActivePage::Connections,
+                McpUiTarget::Migration => self.active_page = ActivePage::Migration,
+                McpUiTarget::Backup => self.active_page = ActivePage::Backup,
+                McpUiTarget::Settings => self.active_page = ActivePage::Settings,
+                McpUiTarget::OpenConnection {
+                    connection_id,
+                    object_name,
+                    mode,
+                } => {
+                    if let Some(conn) = self
+                        .vault_data
+                        .connections
+                        .iter()
+                        .find(|c| c.id == connection_id)
+                        .cloned()
+                    {
+                        self.open_connection_tab(conn, window, cx);
+                        if let ActivePage::Workspace(tid) = &self.active_page {
+                            if let Some(tab) = self.open_tabs.iter().find(|t| &t.tab_id == tid) {
+                                tab.workspace.update(cx, |ws, cx| {
+                                    if let Some(m) = mode.as_deref() {
+                                        ws.mode = match m {
+                                            "structure" => WorkspaceMode::Structure,
+                                            "er" => {
+                                                ws.load_er_diagram(cx);
+                                                WorkspaceMode::Diagram
+                                            }
+                                            "sql" => WorkspaceMode::Sql,
+                                            _ => WorkspaceMode::Data,
+                                        };
+                                    }
+                                    if let Some(obj_name) = object_name.as_deref() {
+                                        if let Some(obj) = ws
+                                            .objects
+                                            .iter()
+                                            .find(|o| o.name == obj_name)
+                                            .cloned()
+                                        {
+                                            ws.select_object(obj, cx);
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                }
+            },
+            McpUiCommand::Refresh => {
+                if let ActivePage::Workspace(tid) = &self.active_page {
+                    if let Some(tab) = self.open_tabs.iter().find(|t| &t.tab_id == tid) {
+                        tab.workspace.update(cx, |ws, cx| {
+                            ws.refresh_objects(cx);
+                            ws.load_data(cx);
+                        });
+                    }
+                }
+            }
+        }
+        self.sync_mcp_ui_snapshot();
         cx.notify();
     }
 
@@ -433,6 +576,10 @@ impl AppShell {
                 self.vault_error = None;
                 if let Ok(new_header) = crypto::read_vault_header() {
                     self.vault_header = Some(new_header.clone());
+                    self.mcp_shared.enable_persistence(
+                        Some((new_header.clone(), self.unlock_secret.clone())),
+                        self.settings.saved_filters.clone(),
+                    );
                     if let Some(sv) = &self.settings_view {
                         sv.update(cx, |v, cx| v.refresh_vault_header(Some(new_header), cx));
                     }
@@ -705,6 +852,7 @@ impl Render for AppShell {
                 .when_some(self.gate_view.clone(), |this, gate| this.child(gate))
                 .into_any_element();
         }
+        self.sync_mcp_ui_snapshot();
 
         // Zed-style colored tab bar + right-side feature tools
         let is_connections = self.active_page == ActivePage::Connections;

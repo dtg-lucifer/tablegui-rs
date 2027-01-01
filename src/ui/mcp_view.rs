@@ -348,7 +348,7 @@ impl Render for McpView {
                 ui_card(cx)
                     .child(card_header(
                         "MCP Client Configuration",
-                        Some("Tools: list_connections, list_objects, describe_object, query, sample_data".into()),
+                        Some("Full parity tools: connections CRUD/test/groups, schema/ER/health/codegen/seed, query/explain/validate/format, edit/truncate/drop, export, filters, migration, backup/restore & UI control".into()),
                         Some(
                             btn_outline("copy-mcp-json", "Copy JSON")
                                 .xs()
