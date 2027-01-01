@@ -212,6 +212,31 @@ impl DbDriver {
         !matches!(self, DbDriver::MongoDb | DbDriver::Redis | DbDriver::DynamoDb)
     }
 
+    /// Returns `true` if an opened database on this engine can contain multiple schemas
+    /// (e.g. PostgreSQL `public` and user-created schemas).
+    pub fn supports_schemas(&self) -> bool {
+        matches!(
+            self,
+            DbDriver::Postgres
+                | DbDriver::CockroachDb
+                | DbDriver::SqlServer
+                | DbDriver::DuckDb
+                | DbDriver::Snowflake
+                | DbDriver::BigQuery
+        )
+    }
+
+    /// Returns the conventional default schema name for schema-supporting engines.
+    pub fn default_schema(&self) -> Option<&'static str> {
+        match self {
+            DbDriver::Postgres | DbDriver::CockroachDb => Some("public"),
+            DbDriver::SqlServer => Some("dbo"),
+            DbDriver::DuckDb => Some("main"),
+            DbDriver::Snowflake => Some("PUBLIC"),
+            _ => None,
+        }
+    }
+
     pub fn object_noun(&self) -> &'static str {
         match self {
             DbDriver::MongoDb => "Collections",

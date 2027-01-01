@@ -22,6 +22,7 @@ use gpui_kit::component::menu::{
     ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem,
 };
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
 };
@@ -733,6 +734,119 @@ impl TableDelegate for ResultTableDelegate {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchemaFilter {
+    All,
+    Named(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaSelectItem {
+    pub filter: SchemaFilter,
+    pub label: SharedString,
+}
+
+impl SelectItem for SchemaSelectItem {
+    type Value = SchemaFilter;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.filter
+    }
+}
+
+/// Choose the initial or preserved schema selection for a schema-capable database.
+fn resolve_schema_selection(
+    driver: DbDriver,
+    schemas: &[String],
+    objects: &[DbObject],
+    current: Option<&str>,
+    has_initialized: bool,
+) -> Option<String> {
+    if !driver.supports_schemas() || schemas.is_empty() {
+        return None;
+    }
+    if has_initialized {
+        return match current {
+            Some(prev) if schemas.iter().any(|s| s == prev) => Some(prev.to_string()),
+            Some(_) => driver
+                .default_schema()
+                .filter(|d| schemas.iter().any(|s| s == d))
+                .map(str::to_string),
+            None => None,
+        };
+    }
+
+    if let Some(def) = driver.default_schema() {
+        if schemas.iter().any(|s| s == def) {
+            let def_has_objs = objects.iter().any(|o| o.schema.as_deref() == Some(def));
+            if def_has_objs || objects.is_empty() {
+                return Some(def.to_string());
+            }
+        }
+    }
+
+    if schemas.len() == 1 {
+        return Some(schemas[0].clone());
+    }
+
+    let mut obj_schemas: BTreeSet<&str> = BTreeSet::new();
+    for obj in objects {
+        if let Some(s) = obj.schema.as_deref().filter(|s| !s.is_empty()) {
+            obj_schemas.insert(s);
+        }
+    }
+    if obj_schemas.len() == 1 {
+        return obj_schemas.into_iter().next().map(str::to_string);
+    }
+
+    if objects.is_empty() {
+        return schemas.first().cloned();
+    }
+
+    None
+}
+
+fn filter_objects(
+    objects: &[DbObject],
+    selected_schema: Option<&str>,
+    query: &str,
+) -> Vec<DbObject> {
+    let q = query.trim().to_lowercase();
+    objects
+        .iter()
+        .filter(|o| {
+            let schema_ok = match selected_schema {
+                Some(s) => o.schema.as_deref() == Some(s),
+                None => true,
+            };
+            let query_ok = q.is_empty()
+                || o.name.to_lowercase().contains(&q)
+                || (selected_schema.is_none()
+                    && o.schema
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains(&q)));
+            schema_ok && query_ok
+        })
+        .cloned()
+        .collect()
+}
+
+fn format_sidebar_object_label(obj: &DbObject, selected_schema: Option<&str>) -> String {
+    if selected_schema.is_some() {
+        return obj.name.clone();
+    }
+    match &obj.schema {
+        Some(s) if s != "public" && s != "main" && !s.starts_with("db") => {
+            format!("{s}.{}", obj.name)
+        }
+        _ => obj.name.clone(),
+    }
+}
+
 pub struct ConnectionWorkspace {
     pub config: ConnectionConfig,
     pub mode: WorkspaceMode,
@@ -740,7 +854,12 @@ pub struct ConnectionWorkspace {
     pub keybindings: KeybindingsConfig,
     pub saved_filters: Vec<SavedTableFilter>,
 
-    // Objects sidebar (cached filtered view for snappy uniform_list rendering)
+    // Objects & schema sidebar (cached filtered view for snappy uniform_list rendering)
+    pub schemas: Vec<String>,
+    pub selected_schema: Option<String>,
+    pub has_initialized_schema: bool,
+    pub schema_select: Entity<SelectState<Vec<SchemaSelectItem>>>,
+    pub schema_select_dirty: bool,
     pub objects: Vec<DbObject>,
     pub filtered_objects: Vec<DbObject>,
     pub object_filter_input: Entity<InputState>,
@@ -817,6 +936,9 @@ impl ConnectionWorkspace {
         let object_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(format!("Filter {}...", config.driver.object_noun()))
+        });
+        let schema_select = cx.new(|cx| {
+            SelectState::new(Vec::<SchemaSelectItem>::new(), None, window, cx).searchable(true)
         });
         let where_placeholder = if config.driver == DbDriver::MongoDb {
             "Filter JSON e.g. {\"active\": true}"
@@ -895,6 +1017,16 @@ impl ConnectionWorkspace {
             }
         });
 
+        let schema_sub = cx.subscribe_in(
+            &schema_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<SchemaSelectItem>>, _, cx| {
+                if let SelectEvent::Confirm(Some(filter)) = ev {
+                    this.select_schema(filter.clone(), cx);
+                }
+            },
+        );
+
         let sql_sub = cx.subscribe_in(&sql_editor, window, |this, state, ev, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.validate_current_sql(state, cx);
@@ -945,6 +1077,11 @@ impl ConnectionWorkspace {
             page_size: page_size.max(25),
             keybindings,
             saved_filters,
+            schemas: Vec::new(),
+            selected_schema: None,
+            has_initialized_schema: false,
+            schema_select,
+            schema_select_dirty: false,
             objects: Vec::new(),
             filtered_objects: Vec::new(),
             object_filter_input,
@@ -988,20 +1125,129 @@ impl ConnectionWorkspace {
             query_history: Vec::new(),
             show_history: false,
             status_banner: None,
-            _subs: vec![inline_sub, filter_sub, sql_sub, data_sub, sql_tbl_sub],
+            _subs: vec![inline_sub, filter_sub, schema_sub, sql_sub, data_sub, sql_tbl_sub],
         };
         ws.refresh_objects(cx);
         ws
     }
 
     fn rebuild_filtered_objects(&mut self) {
-        let q = self.object_filter.trim().to_lowercase();
-        self.filtered_objects = self
-            .objects
-            .iter()
-            .filter(|o| q.is_empty() || o.name.to_lowercase().contains(&q))
-            .cloned()
-            .collect();
+        self.filtered_objects = filter_objects(
+            &self.objects,
+            self.selected_schema.as_deref(),
+            &self.object_filter,
+        );
+    }
+
+    fn build_schema_select_items(&self) -> Vec<SchemaSelectItem> {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for obj in &self.objects {
+            if let Some(s) = obj.schema.as_deref() {
+                *counts.entry(s).or_insert(0) += 1;
+            }
+        }
+        let mut items = Vec::with_capacity(self.schemas.len() + 1);
+        if self.schemas.len() > 1 {
+            items.push(SchemaSelectItem {
+                filter: SchemaFilter::All,
+                label: SharedString::from(format!("All Schemas ({})", self.objects.len())),
+            });
+        }
+        for schema in &self.schemas {
+            let cnt = counts.get(schema.as_str()).copied().unwrap_or(0);
+            items.push(SchemaSelectItem {
+                filter: SchemaFilter::Named(schema.clone()),
+                label: SharedString::from(format!("{schema} ({cnt})")),
+            });
+        }
+        items
+    }
+
+    fn sync_schema_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.schema_select_dirty {
+            return;
+        }
+        self.schema_select_dirty = false;
+        if !self.config.driver.supports_schemas() {
+            return;
+        }
+        let items = self.build_schema_select_items();
+        let target = match &self.selected_schema {
+            Some(s) => SchemaFilter::Named(s.clone()),
+            None => SchemaFilter::All,
+        };
+        self.schema_select.update(cx, |sel, cx| {
+            sel.set_items(items, window, cx);
+            sel.set_selected_value(&target, window, cx);
+        });
+    }
+
+    fn clear_selected_object(&mut self, cx: &mut Context<Self>) {
+        self.selected_object = None;
+        self.page = 0;
+        self.selected_cell = None;
+        self.inline_edit = None;
+        self.staged_edits.clear();
+        self.staged_inserts.clear();
+        self.staged_deletes.clear();
+        self.active_sorts.clear();
+        self.show_row_composer = false;
+        self.row_composer_inputs.clear();
+        self.fk_stack.clear();
+        self.data_result = None;
+        self.structure = None;
+        self.codegen_cache_key = None;
+        let null_color = cx.theme().muted_foreground;
+        let primary_color = cx.theme().primary;
+        self.data_table.update(cx, |table, cx| {
+            *table.delegate_mut() = ResultTableDelegate::empty(null_color, primary_color);
+            table.refresh(cx);
+        });
+    }
+
+    pub fn select_schema(&mut self, filter: SchemaFilter, cx: &mut Context<Self>) {
+        let new_schema = match filter {
+            SchemaFilter::All => None,
+            SchemaFilter::Named(name) => Some(name),
+        };
+        if self.selected_schema == new_schema {
+            return;
+        }
+        self.selected_schema = new_schema;
+        self.has_initialized_schema = true;
+        self.rebuild_filtered_objects();
+
+        let keep_current = self.selected_object.as_ref().is_some_and(|obj| {
+            self.selected_schema
+                .as_deref()
+                .is_none_or(|s| obj.schema.as_deref() == Some(s))
+        });
+        if !keep_current {
+            let next_obj = self
+                .filtered_objects
+                .first()
+                .cloned()
+                .or_else(|| {
+                    self.objects
+                        .iter()
+                        .find(|o| {
+                            self.selected_schema
+                                .as_deref()
+                                .is_none_or(|s| o.schema.as_deref() == Some(s))
+                        })
+                        .cloned()
+                });
+            if let Some(obj) = next_obj {
+                self.select_object(obj, cx);
+            } else {
+                self.clear_selected_object(cx);
+            }
+        }
+
+        if self.mode == WorkspaceMode::Diagram {
+            self.load_er_diagram(cx);
+        }
+        cx.notify();
     }
 
     fn fk_map(&self) -> HashMap<String, ForeignKeyInfo> {
@@ -1045,20 +1291,57 @@ impl ConnectionWorkspace {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = db::list_objects(cfg).await;
+            let res = db::list_objects_and_schemas(cfg).await;
             let _ = this.update(cx, |this, cx| {
                 this.loading_objects = false;
                 match res {
-                    Ok(objs) => {
+                    Ok((objs, schemas)) => {
                         if let Ok(mut cache) = this.schema_cache.write() {
                             cache.objects = objs.clone();
                         }
-                        let first = objs.first().cloned();
+                        this.schemas = schemas;
+                        this.selected_schema = resolve_schema_selection(
+                            this.config.driver,
+                            &this.schemas,
+                            &objs,
+                            this.selected_schema.as_deref(),
+                            this.has_initialized_schema,
+                        );
+                        if this.config.driver.supports_schemas() && !this.schemas.is_empty() {
+                            this.has_initialized_schema = true;
+                        }
+                        this.schema_select_dirty = true;
                         this.objects = objs;
                         this.rebuild_filtered_objects();
-                        if this.selected_object.is_none() {
-                            if let Some(obj) = first {
+
+                        let selected_valid = this.selected_object.as_ref().is_some_and(|sel| {
+                            this.selected_schema
+                                .as_deref()
+                                .is_none_or(|s| sel.schema.as_deref() == Some(s))
+                                && this
+                                    .objects
+                                    .iter()
+                                    .any(|o| o.name == sel.name && o.schema == sel.schema)
+                        });
+                        if !selected_valid {
+                            let next_obj = this
+                                .filtered_objects
+                                .first()
+                                .cloned()
+                                .or_else(|| {
+                                    this.objects
+                                        .iter()
+                                        .find(|o| {
+                                            this.selected_schema
+                                                .as_deref()
+                                                .is_none_or(|s| o.schema.as_deref() == Some(s))
+                                        })
+                                        .cloned()
+                                });
+                            if let Some(obj) = next_obj {
                                 this.select_object(obj, cx);
+                            } else if this.selected_object.is_some() {
+                                this.clear_selected_object(cx);
                             }
                         }
                     }
@@ -1411,8 +1694,12 @@ impl ConnectionWorkspace {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(()) => {
-                        if this.selected_object.as_ref().is_some_and(|s| s.name == o.name) {
-                            this.selected_object = None;
+                        if this
+                            .selected_object
+                            .as_ref()
+                            .is_some_and(|s| s.name == o.name && s.schema == o.schema)
+                        {
+                            this.clear_selected_object(cx);
                         }
                         this.status_banner = Some((true, format!("Dropped '{}'.", o.name)));
                         this.refresh_objects(cx);
@@ -1990,6 +2277,11 @@ impl ConnectionWorkspace {
                 Some(s) if !s.is_empty() => format!("`{s}`.`{}`", obj.name),
                 _ => format!("`{}`", obj.name),
             }
+        } else if self.config.driver == DbDriver::SqlServer {
+            match &obj.schema {
+                Some(s) if !s.is_empty() => format!("[{s}].[{}]", obj.name),
+                _ => format!("[{}]", obj.name),
+            }
         } else {
             match &obj.schema {
                 Some(s) if !s.is_empty() && s != "main" => format!("\"{s}\".\"{}\"", obj.name),
@@ -2001,6 +2293,8 @@ impl ConnectionWorkspace {
     fn quote_col_for_sql(&self, col: &str) -> String {
         if matches!(self.config.driver, DbDriver::MySql | DbDriver::MariaDb) {
             format!("`{}`", col.replace('`', "``"))
+        } else if self.config.driver == DbDriver::SqlServer {
+            format!("[{}]", col.replace(']', "]]"))
         } else {
             format!("\"{}\"", col.replace('"', "\"\""))
         }
@@ -2426,6 +2720,11 @@ impl ConnectionWorkspace {
             .objects
             .iter()
             .filter(|o| o.kind == "table" || o.kind == "collection")
+            .filter(|o| {
+                self.selected_schema
+                    .as_deref()
+                    .is_none_or(|s| o.schema.as_deref() == Some(s))
+            })
             .take(40)
             .cloned()
             .collect();
@@ -2528,7 +2827,19 @@ impl ConnectionWorkspace {
                 cx.notify();
             }
             ErAction::OpenTableData(tbl) => {
-                if let Some(obj) = self.objects.iter().find(|o| o.name == tbl).cloned() {
+                let target = self
+                    .objects
+                    .iter()
+                    .find(|o| {
+                        o.name == tbl
+                            && self
+                                .selected_schema
+                                .as_deref()
+                                .is_none_or(|s| o.schema.as_deref() == Some(s))
+                    })
+                    .or_else(|| self.objects.iter().find(|o| o.name == tbl))
+                    .cloned();
+                if let Some(obj) = target {
                     self.mode = WorkspaceMode::Data;
                     self.select_object(obj, cx);
                 }
@@ -2685,6 +2996,7 @@ impl ConnectionWorkspace {
 
 impl Render for ConnectionWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_schema_select(window, cx);
         if self.mode == WorkspaceMode::Structure {
             self.sync_codegen_editor(window, cx);
         }
@@ -2715,12 +3027,10 @@ impl Render for ConnectionWorkspace {
                             "string" | "hash" | "list" | "set" | "zset" => "K",
                             _ => "T",
                         };
-                        let label = match &obj.schema {
-                            Some(s) if s != "public" && s != "main" && !s.starts_with("db") => {
-                                format!("{s}.{}", obj.name)
-                            }
-                            _ => obj.name.clone(),
-                        };
+                        let label = format_sidebar_object_label(
+                            obj,
+                            this.selected_schema.as_deref(),
+                        );
                         let count_label = obj
                             .row_estimate
                             .map(|n| n.to_string())
@@ -4302,6 +4612,29 @@ impl Render for ConnectionWorkspace {
             )
         });
 
+        let sidebar_empty_hint = if obj_count == 0 {
+            Some(if self.loading_objects {
+                format!("Loading {}...", self.config.driver.object_noun().to_lowercase())
+            } else if !self.object_filter.trim().is_empty() {
+                format!(
+                    "No matching {}",
+                    self.config.driver.object_noun().to_lowercase()
+                )
+            } else if let Some(schema) = &self.selected_schema {
+                format!(
+                    "No {} in schema '{schema}'",
+                    self.config.driver.object_noun().to_lowercase()
+                )
+            } else {
+                format!(
+                    "No {} found",
+                    self.config.driver.object_noun().to_lowercase()
+                )
+            })
+        } else {
+            None
+        };
+
         div()
             .size_full()
             .relative()
@@ -4315,6 +4648,51 @@ impl Render for ConnectionWorkspace {
                             .bg(theme.sidebar)
                             .border_r_1()
                             .border_color(theme.sidebar_border)
+                            .when(self.config.driver.supports_schemas(), |this| {
+                                this.child(
+                                    v_flex()
+                                        .px_3()
+                                        .pt_3()
+                                        .pb_2()
+                                        .gap_1p5()
+                                        .border_b_1()
+                                        .border_color(theme.sidebar_border)
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("SCHEMA"),
+                                                )
+                                                .when(self.schemas.len() > 1, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(format!(
+                                                                "{} schemas",
+                                                                self.schemas.len()
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            Select::new(&self.schema_select)
+                                                .small()
+                                                .placeholder(if self.loading_objects {
+                                                    "Loading schemas..."
+                                                } else {
+                                                    "Select schema..."
+                                                })
+                                                .search_placeholder("Search schemas...")
+                                                .highlight_matches(true),
+                                        ),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .p_3()
@@ -4331,7 +4709,29 @@ impl Render for ConnectionWorkspace {
                                         ),
                                     ),
                             )
-                            .child(div().flex_1().overflow_hidden().child(object_list)),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .map(|container| {
+                                        if let Some(hint) = sidebar_empty_hint {
+                                            container.child(
+                                                div()
+                                                    .size_full()
+                                                    .px_4()
+                                                    .py_6()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(hint),
+                                            )
+                                        } else {
+                                            container.child(object_list)
+                                        }
+                                    }),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -4347,5 +4747,86 @@ impl Render for ConnectionWorkspace {
             )
             .when_some(viewer_overlay, |this, overlay| this.child(overlay))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(name: &str, schema: Option<&str>) -> DbObject {
+        DbObject {
+            name: name.to_string(),
+            schema: schema.map(str::to_string),
+            kind: "table".to_string(),
+            row_estimate: None,
+        }
+    }
+
+    #[test]
+    fn schema_selection_defaults_and_preservation() {
+        let schemas = vec!["public".into(), "analytics".into(), "empty_s".into()];
+        let objs = vec![obj("users", Some("public")), obj("events", Some("analytics"))];
+
+        // Initial load prefers default schema `public` when it has objects
+        assert_eq!(
+            resolve_schema_selection(DbDriver::Postgres, &schemas, &objs, None, false),
+            Some("public".to_string())
+        );
+
+        // If `public` is empty and only `analytics` has objects, select `analytics`
+        let objs_no_pub = vec![obj("events", Some("analytics"))];
+        assert_eq!(
+            resolve_schema_selection(DbDriver::Postgres, &schemas, &objs_no_pub, None, false),
+            Some("analytics".to_string())
+        );
+
+        // If user explicitly picked `All Schemas` (None) after init, preserve None on refresh
+        assert_eq!(
+            resolve_schema_selection(DbDriver::Postgres, &schemas, &objs, None, true),
+            None
+        );
+
+        // If user picked `empty_s` and it still exists, preserve it on refresh
+        assert_eq!(
+            resolve_schema_selection(
+                DbDriver::Postgres,
+                &schemas,
+                &objs,
+                Some("empty_s"),
+                true
+            ),
+            Some("empty_s".to_string())
+        );
+
+        // Non-schema engines never select a schema filter
+        assert_eq!(
+            resolve_schema_selection(DbDriver::MySql, &schemas, &objs, None, false),
+            None
+        );
+    }
+
+    #[test]
+    fn filter_objects_and_label_formatting() {
+        let objs = vec![
+            obj("users", Some("public")),
+            obj("events", Some("analytics")),
+            obj("sessions", Some("analytics")),
+        ];
+
+        let only_analytics = filter_objects(&objs, Some("analytics"), "");
+        assert_eq!(only_analytics.len(), 2);
+        assert_eq!(
+            format_sidebar_object_label(&only_analytics[0], Some("analytics")),
+            "events"
+        );
+
+        let all_schemas = filter_objects(&objs, None, "analytics");
+        assert_eq!(all_schemas.len(), 2);
+        assert_eq!(
+            format_sidebar_object_label(&objs[1], None),
+            "analytics.events"
+        );
+        assert_eq!(format_sidebar_object_label(&objs[0], None), "users");
     }
 }

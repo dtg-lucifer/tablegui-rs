@@ -582,6 +582,51 @@ pub async fn test_connection(config: &ConnectionConfig) -> Result<String> {
     }
 }
 
+pub async fn list_schemas(config: &ConnectionConfig) -> Result<Vec<String>> {
+    match config.driver {
+        DbDriver::DuckDb => {
+            let res = duckdb_execute(
+                config,
+                "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('pg_catalog', 'information_schema') ORDER BY CASE WHEN schema_name = 'main' THEN 0 ELSE 1 END, schema_name",
+                true,
+            )
+            .await?;
+            Ok(res
+                .rows
+                .into_iter()
+                .filter_map(|r| r.first().map(|c| c.display()))
+                .collect())
+        }
+        DbDriver::Snowflake => {
+            let res = snowflake_execute(
+                config,
+                "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME != 'INFORMATION_SCHEMA' ORDER BY CASE WHEN SCHEMA_NAME = 'PUBLIC' THEN 0 ELSE 1 END, SCHEMA_NAME",
+                true,
+            )
+            .await?;
+            Ok(res
+                .rows
+                .into_iter()
+                .filter_map(|r| r.first().map(|c| c.display()))
+                .collect())
+        }
+        DbDriver::BigQuery => {
+            let res = bigquery_execute(
+                config,
+                "SELECT schema_name FROM `region-us`.INFORMATION_SCHEMA.SCHEMATA ORDER BY schema_name",
+                true,
+            )
+            .await?;
+            Ok(res
+                .rows
+                .into_iter()
+                .filter_map(|r| r.first().map(|c| c.display()))
+                .collect())
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 pub async fn list_objects(config: &ConnectionConfig) -> Result<Vec<DbObject>> {
     match config.driver {
         DbDriver::ClickHouse => {
@@ -725,10 +770,17 @@ pub async fn describe_object(config: &ConnectionConfig, object: &DbObject) -> Re
             })
         }
         DbDriver::DuckDb => {
-            let sql = format!(
-                "PRAGMA table_info('{}')",
-                object.name.replace('\'', "''")
-            );
+            let qualified = match &object.schema {
+                Some(s) if !s.is_empty() && s != "main" => {
+                    format!(
+                        "\"{}\".\"{}\"",
+                        s.replace('"', "\"\""),
+                        object.name.replace('"', "\"\"")
+                    )
+                }
+                _ => object.name.clone(),
+            };
+            let sql = format!("PRAGMA table_info('{}')", qualified.replace('\'', "''"));
             let res = duckdb_execute(config, &sql, true).await?;
             let columns = res
                 .rows

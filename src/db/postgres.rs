@@ -93,6 +93,23 @@ pub async fn test_connection(config: &ConnectionConfig) -> Result<String> {
     Ok(format!("Connected: {short}"))
 }
 
+pub async fn list_schemas(config: &ConnectionConfig) -> Result<Vec<String>> {
+    let client = connect_pg(config).await?;
+    let rows = client
+        .query(
+            "SELECT nspname
+             FROM pg_namespace
+             WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'crdb_internal')
+               AND nspname NOT LIKE 'pg_temp_%'
+               AND nspname NOT LIKE 'pg_toast_temp_%'
+             ORDER BY CASE WHEN nspname = 'public' THEN 0 ELSE 1 END, nspname",
+            &[],
+        )
+        .await?;
+
+    Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
+}
+
 pub async fn list_objects(config: &ConnectionConfig) -> Result<Vec<DbObject>> {
     let client = connect_pg(config).await?;
     let rows = client
