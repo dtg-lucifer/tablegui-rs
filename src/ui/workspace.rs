@@ -2456,7 +2456,7 @@ impl ConnectionWorkspace {
 
     pub fn export_er_diagram(&mut self, format: &str, cx: &mut Context<Self>) {
         if self.er_diagram.structures.is_empty() {
-            self.er_diagram.status_message = Some((false, "No ER diagram tables loaded.".into()));
+            self.status_banner = Some((false, "No ER diagram tables loaded.".into()));
             cx.notify();
             return;
         }
@@ -2477,17 +2477,18 @@ impl ConnectionWorkspace {
                 match self.er_diagram.export_png_bytes() {
                     Ok(bytes) => match std::fs::write(&path, &bytes) {
                         Ok(()) => {
-                            let msg = format!("Exported ER diagram PNG to {}", path.display());
-                            self.er_diagram.status_message = Some((true, msg.clone()));
-                            self.status_banner = Some((true, msg));
+                            self.status_banner = Some((
+                                true,
+                                format!("Exported ER diagram PNG to {}", path.display()),
+                            ));
                         }
                         Err(e) => {
-                            self.er_diagram.status_message =
+                            self.status_banner =
                                 Some((false, format!("Failed to write PNG: {e}")));
                         }
                     },
                     Err(e) => {
-                        self.er_diagram.status_message =
+                        self.status_banner =
                             Some((false, format!("PNG export failed: {e:#}")));
                     }
                 }
@@ -2498,15 +2499,16 @@ impl ConnectionWorkspace {
                 let path = base_dir.join(format!("rstablegui_er_{safe_conn}_{ts}.md"));
                 match std::fs::write(&path, &md) {
                     Ok(()) => {
-                        let msg = format!(
-                            "Exported ER diagram Markdown (.md) to {} and copied to clipboard.",
-                            path.display()
-                        );
-                        self.er_diagram.status_message = Some((true, msg.clone()));
-                        self.status_banner = Some((true, msg));
+                        self.status_banner = Some((
+                            true,
+                            format!(
+                                "Exported ER diagram Markdown (.md) to {} and copied to clipboard.",
+                                path.display()
+                            ),
+                        ));
                     }
                     Err(e) => {
-                        self.er_diagram.status_message = Some((
+                        self.status_banner = Some((
                             true,
                             format!("Copied ER Markdown to clipboard (file write skipped: {e})."),
                         ));
@@ -2557,7 +2559,7 @@ impl ConnectionWorkspace {
             }
             ErAction::ResetLayout => {
                 self.er_diagram.reset_layout();
-                self.er_diagram.status_message = None;
+                self.status_banner = None;
                 cx.notify();
             }
             ErAction::ToggleExpandAll => {
@@ -2567,7 +2569,7 @@ impl ConnectionWorkspace {
             ErAction::ExportPng => self.export_er_diagram("png", cx),
             ErAction::ExportMarkdown => self.export_er_diagram("md", cx),
             ErAction::CopyMermaid => {
-                self.er_diagram.status_message =
+                self.status_banner =
                     Some((true, "Copied Mermaid erDiagram code to clipboard.".into()));
                 cx.notify();
             }

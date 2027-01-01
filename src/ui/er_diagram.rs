@@ -67,7 +67,6 @@ pub struct ErDiagramState {
     pub zoom: f32,
     pub pan_x: f32,
     pub pan_y: f32,
-    pub status_message: Option<(bool, String)>,
 }
 
 impl ErDiagramState {
@@ -107,7 +106,6 @@ impl ErDiagramState {
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
-            status_message: None,
         };
         state.reset_layout();
         state
@@ -827,17 +825,6 @@ where
                         ),
                 ),
         )
-        .when_some(state.status_message.clone(), |this, (ok, msg)| {
-            this.child(
-                div()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar)
-                    .child(crate::ui::components::status_banner(ok, msg, cx)),
-            )
-        })
         .child(
             div()
                 .id("er-scroll-viewport")
