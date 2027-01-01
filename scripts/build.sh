@@ -76,6 +76,10 @@ cp "$ROOT_DIR/assets/rstablegui.svg" "$STAGE_DIR/assets/rstablegui.svg"
 cp "$ROOT_DIR/packaging/linux/rstablegui.desktop" "$STAGE_DIR/packaging/linux/rstablegui.desktop"
 cp "$ROOT_DIR/scripts/install-linux.sh" "$STAGE_DIR/scripts/install-linux.sh"
 chmod +x "$STAGE_DIR/scripts/install-linux.sh"
+if [ -f "$ROOT_DIR/scripts/uninstall-linux.sh" ]; then
+  cp "$ROOT_DIR/scripts/uninstall-linux.sh" "$STAGE_DIR/scripts/uninstall-linux.sh"
+  chmod +x "$STAGE_DIR/scripts/uninstall-linux.sh"
+fi
 [ -f "$ROOT_DIR/FEATURES.md" ] && cp "$ROOT_DIR/FEATURES.md" "$STAGE_DIR/FEATURES.md"
 
 echo "==> Staged artifacts in: $STAGE_DIR"

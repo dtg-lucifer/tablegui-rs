@@ -31,7 +31,7 @@ jobs:
 
       - name: Build & stage Linux bundle
         run: |
-          chmod +x scripts/build.sh scripts/install-linux.sh
+          chmod +x scripts/build.sh scripts/install-linux.sh scripts/uninstall-linux.sh
           ./scripts/build.sh --release
           tar -C dist -czvf rstablegui-linux-x86_64.tar.gz rstablegui-linux
 
@@ -56,6 +56,7 @@ jobs:
           Copy-Item target\release\rstablegui.exe dist\rstablegui-windows\rstablegui.exe
           Copy-Item assets\rstablegui.svg dist\rstablegui-windows\assets\rstablegui.svg
           Copy-Item scripts\install-windows.ps1 dist\rstablegui-windows\scripts\install-windows.ps1
+          Copy-Item scripts\uninstall-windows.ps1 dist\rstablegui-windows\scripts\uninstall-windows.ps1
           Copy-Item FEATURES.md dist\rstablegui-windows\FEATURES.md
           Compress-Archive -Path dist\rstablegui-windows\* -DestinationPath rstablegui-windows-x86_64.zip -Force
 

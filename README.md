@@ -6,6 +6,20 @@ Supports **PostgreSQL**, **SQLite**, **MongoDB**, and **Redis** with hardware-ac
 
 ---
 
+## Table of Contents
+
+- [Screenshots](#screenshots) (full tour in [GALLERY.md](GALLERY.md))
+- [Highlights](#highlights)
+- [Installation](#installation)
+  - [Option 1: Install from GitHub Releases (Prebuilt Binaries)](#option-1-install-from-github-releases-prebuilt-binaries)
+  - [Option 2: Build & Install from Source](#option-2-build--install-from-source)
+- [Uninstalling](#uninstalling)
+  - [Linux](#linux)
+  - [Windows](#windows)
+- [CI/CD Workflows](#cicd-workflows)
+
+---
+
 ## Screenshots
 
 ### Connection Manager & Folder Organization
@@ -65,10 +79,6 @@ For system-wide installation (`/usr/local/bin` and `/usr/local/share`), run:
 ```bash
 sudo ./scripts/install-linux.sh --system
 ```
-To uninstall:
-```bash
-./scripts/install-linux.sh --uninstall
-```
 
 #### Windows (`.zip` + Start Menu shortcut)
 1. Download `rstablegui-windows-x86_64.zip` from GitHub Releases and extract it.
@@ -77,11 +87,6 @@ To uninstall:
    powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -NoBuild
    ```
 This installs `rstablegui.exe` to `%LOCALAPPDATA%\rstablegui\bin`, adds it to your user `PATH`, and creates a Start Menu shortcut.
-
-To uninstall:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1 -Uninstall
-```
 
 ---
 
@@ -121,6 +126,34 @@ Ensure Visual Studio C++ Build Tools and the Rust MSVC toolchain are installed:
 git clone <your-repo-url> rstablegui
 cd rstablegui
 powershell -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1
+```
+
+---
+
+## Uninstalling
+
+### Linux
+Run the uninstall script to remove the `rstablegui` binary, SVG icon, and `.desktop` launcher:
+```bash
+# User-local installation (~/.local)
+./scripts/uninstall-linux.sh
+
+# System-wide installation (/usr/local)
+sudo ./scripts/uninstall-linux.sh --system
+```
+By default, your saved settings and encrypted connection vault (`~/.config/rstablegui`) are preserved. To delete them as well, pass `--purge-config`:
+```bash
+./scripts/uninstall-linux.sh --purge-config
+```
+
+### Windows
+Run the PowerShell uninstall script to remove `%LOCALAPPDATA%\rstablegui`, the Start Menu shortcut, and the user `PATH` entry:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-windows.ps1
+```
+By default, your saved settings and encrypted connection vault (`%APPDATA%\rstablegui`) are preserved. To delete them as well, pass `-PurgeConfig`:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-windows.ps1 -PurgeConfig
 ```
 
 ---
