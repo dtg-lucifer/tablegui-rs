@@ -14,8 +14,9 @@ Supports **PostgreSQL**, **SQLite**, **MongoDB**, **Redis**, **MySQL / MariaDB**
 - [Features](#features)
 - [Highlights](#highlights)
 - [Installation](#installation)
-  - [Option 1: Install from GitHub Releases (Prebuilt Binaries)](#option-1-install-from-github-releases-prebuilt-binaries)
-  - [Option 2: Build & Install from Source](#option-2-build--install-from-source)
+  - [Option 1: Quick Install via `curl` (Recommended)](#option-1-quick-install-via-curl-recommended)
+  - [Option 2: Manual Install from GitHub Releases](#option-2-manual-install-from-github-releases)
+  - [Option 3: Build & Install from Source](#option-3-build--install-from-source)
 - [Uninstalling](#uninstalling)
   - [Linux](#linux)
   - [Windows](#windows)
@@ -80,7 +81,27 @@ See [FEATURES.md](FEATURES.md) for the complete feature inventory and roadmap.
 
 ## Installation
 
-### Option 1: Install from GitHub Releases (Prebuilt Binaries)
+### Option 1: Quick Install via `curl` (Recommended)
+
+Use [`install.sh`](install.sh) or [`install.bat`](install.bat) to automatically download the latest GitHub Release archive, extract it, and install `rstablegui` on your system.
+
+#### Linux (`x86_64`)
+```bash
+curl -fsSL https://raw.githubusercontent.com/dtg-lucifer/tablegui-rs/master/install.sh | bash
+```
+For system-wide installation (`/usr/local/bin` and `/usr/local/share`):
+```bash
+curl -fsSL https://raw.githubusercontent.com/dtg-lucifer/tablegui-rs/master/install.sh | sudo bash -s -- --system
+```
+
+#### Windows (`x86_64`, Command Prompt / `cmd.exe`)
+```bat
+curl -fsSL https://raw.githubusercontent.com/dtg-lucifer/tablegui-rs/master/install.bat -o "%TEMP%\rstablegui-install.bat" && call "%TEMP%\rstablegui-install.bat" && del /q "%TEMP%\rstablegui-install.bat"
+```
+
+---
+
+### Option 2: Manual Install from GitHub Releases
 
 Every push and tagged release publishes prebuilt Linux (`x86_64`) and Windows (`x86_64`) archives to the **Releases** tab on GitHub.
 
@@ -111,7 +132,7 @@ This installs `rstablegui.exe` to `%LOCALAPPDATA%\rstablegui\bin`, adds it to yo
 
 ---
 
-### Option 2: Build & Install from Source
+### Option 3: Build & Install from Source
 
 #### Prerequisites (Linux)
 - **Rust toolchain** (`rustup` / `cargo` stable, Rust 2024 edition)
