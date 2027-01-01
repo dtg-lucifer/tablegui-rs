@@ -3,7 +3,7 @@ use crate::migrate::{self, MigrationOptions};
 use crate::models::{ConnectionConfig, DbObject};
 use crate::ui::components::{
     BadgeTone, btn_outline, btn_primary, card_header, driver_badge, empty_state, section_heading,
-    shadcn_badge, ui_card,
+    shadcn_badge, status_banner, ui_card,
 };
 use crate::ui::theme::{mono_text_size, parse_hex_hsla};
 use gpui_kit::assets::IconName as AssetIcon;
@@ -30,6 +30,7 @@ pub struct MigrationView {
     pub current_object: String,
     pub rows_migrated: u64,
     pub logs: Vec<String>,
+    pub last_status: Option<(bool, String)>,
 }
 
 impl MigrationView {
@@ -49,6 +50,7 @@ impl MigrationView {
             current_object: String::new(),
             rows_migrated: 0,
             logs: Vec::new(),
+            last_status: None,
         }
     }
 
@@ -132,12 +134,20 @@ impl MigrationView {
 
         self.migrating = true;
         self.progress_pct = 0.05;
+        self.rows_migrated = 0;
+        self.last_status = None;
+        self.current_object = if self.options.wipe_target {
+            "Wiping target database...".to_string()
+        } else {
+            String::new()
+        };
         self.logs.push(format!(
-            "Starting migration: '{}' ({}) -> '{}' ({})",
+            "Starting migration: '{}' ({}) -> '{}' ({}){}",
             src.name,
             src.driver.display_name(),
             dst.name,
-            dst.driver.display_name()
+            dst.driver.display_name(),
+            if self.options.wipe_target { " [Wipe Target DB First: ON]" } else { "" }
         ));
         let opts = self.options.clone();
         cx.notify();
@@ -177,16 +187,23 @@ impl MigrationView {
             let final_res = handle.await;
             let _ = this.update(cx, |this, cx| {
                 this.migrating = false;
+                this.current_object.clear();
                 match final_res {
                     Ok(Ok(rows)) => {
                         this.progress_pct = 1.0;
-                        this.logs.push(format!("Completed successfully! Migrated {rows} row(s)."));
+                        let msg = format!("Completed successfully! Migrated {rows} row(s).");
+                        this.last_status = Some((true, msg.clone()));
+                        this.logs.push(msg);
                     }
                     Ok(Err(e)) => {
-                        this.logs.push(format!("Migration failed: {e:#}"));
+                        let msg = format!("Migration failed: {e:#}");
+                        this.last_status = Some((false, msg.clone()));
+                        this.logs.push(msg);
                     }
                     Err(e) => {
-                        this.logs.push(format!("Migration task error: {e}"));
+                        let msg = format!("Migration task error: {e}");
+                        this.last_status = Some((false, msg.clone()));
+                        this.logs.push(msg);
                     }
                 }
                 cx.notify();
@@ -207,7 +224,9 @@ impl Render for MigrationView {
             .p_8()
             .child(
                 v_flex()
+                    .w_full()
                     .max_w(px(900.))
+                    .min_w_0()
                     .mx_auto()
                     .gap_6()
                     .child(section_heading(
@@ -218,11 +237,14 @@ impl Render for MigrationView {
                     // Source & Target Pickers
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_4()
                             .items_stretch()
                             .child(
                                 ui_card(cx)
                                     .flex_1()
+                                    .min_w_0()
                                     .child(card_header("Source Database", None, None, cx))
                                     .child(
                                         v_flex()
@@ -277,6 +299,7 @@ impl Render for MigrationView {
                             .child(
                                 ui_card(cx)
                                     .flex_1()
+                                    .min_w_0()
                                     .child(card_header("Target Database", None, None, cx))
                                     .child(
                                         v_flex()
@@ -330,66 +353,115 @@ impl Render for MigrationView {
                     // Options & Actions
                     .child(
                         ui_card(cx).child(
-                            h_flex()
+                            v_flex()
                                 .p_5()
-                                .gap_5()
-                                .items_center()
-                                .justify_between()
+                                .gap_3()
                                 .child(
                                     h_flex()
-                                        .gap_4()
+                                        .gap_5()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
                                         .child(
-                                            Switch::new("mig-create-tbl")
-                                                .checked(self.options.create_tables)
-                                                .label("Create Tables")
-                                                .on_click(cx.listener(|this, v, _, cx| {
-                                                    this.options.create_tables = *v;
-                                                    cx.notify();
-                                                })),
+                                            h_flex()
+                                                .gap_4()
+                                                .flex_wrap()
+                                                .child(
+                                                    Switch::new("mig-wipe-db")
+                                                        .checked(self.options.wipe_target)
+                                                        .label("Wipe Target DB First")
+                                                        .on_click(cx.listener(|this, v, _, cx| {
+                                                            this.options.wipe_target = *v;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Switch::new("mig-create-tbl")
+                                                        .checked(self.options.create_tables)
+                                                        .label("Create Tables")
+                                                        .on_click(cx.listener(|this, v, _, cx| {
+                                                            this.options.create_tables = *v;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .when(!self.options.wipe_target, |this| {
+                                                    this.child(
+                                                        Switch::new("mig-trunc-tbl")
+                                                            .checked(self.options.truncate_target)
+                                                            .label("Truncate Target")
+                                                            .on_click(cx.listener(|this, v, _, cx| {
+                                                                this.options.truncate_target = *v;
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                })
+                                                .child(
+                                                    Switch::new("mig-data")
+                                                        .checked(self.options.migrate_data)
+                                                        .label("Copy Rows")
+                                                        .on_click(cx.listener(|this, v, _, cx| {
+                                                            this.options.migrate_data = *v;
+                                                            cx.notify();
+                                                        })),
+                                                ),
                                         )
                                         .child(
-                                            Switch::new("mig-trunc-tbl")
-                                                .checked(self.options.truncate_target)
-                                                .label("Truncate Target")
-                                                .on_click(cx.listener(|this, v, _, cx| {
-                                                    this.options.truncate_target = *v;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Switch::new("mig-data")
-                                                .checked(self.options.migrate_data)
-                                                .label("Copy Rows")
-                                                .on_click(cx.listener(|this, v, _, cx| {
-                                                    this.options.migrate_data = *v;
-                                                    cx.notify();
-                                                })),
+                                            h_flex()
+                                                .gap_2()
+                                                .child(
+                                                    btn_outline(
+                                                        "inspect-src-btn",
+                                                        if self.inspecting { "Inspecting..." } else { "1. Load Objects" },
+                                                    )
+                                                    .disabled(self.inspecting || self.migrating)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.inspect_source(cx);
+                                                    })),
+                                                )
+                                                .child(
+                                                    btn_primary(
+                                                        "start-mig-btn",
+                                                        if self.migrating { "Migrating..." } else { "2. Migrate Data" },
+                                                    )
+                                                    .disabled(self.migrating || self.selected_objects.is_empty())
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.start_migration(cx);
+                                                    })),
+                                                ),
                                         ),
                                 )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(
-                                            btn_outline(
-                                                "inspect-src-btn",
-                                                if self.inspecting { "Inspecting..." } else { "1. Load Objects" },
-                                            )
-                                            .disabled(self.inspecting || self.migrating)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.inspect_source(cx);
-                                            })),
-                                        )
-                                        .child(
-                                            btn_primary(
-                                                "start-mig-btn",
-                                                if self.migrating { "Migrating..." } else { "2. Migrate Data" },
-                                            )
-                                            .disabled(self.migrating || self.selected_objects.is_empty())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.start_migration(cx);
-                                            })),
-                                        ),
-                                ),
+                                .when(self.options.wipe_target, |this| {
+                                    let target_name = self
+                                        .target_id
+                                        .as_ref()
+                                        .and_then(|id| self.connections.iter().find(|c| &c.id == id))
+                                        .map(|c| format!("'{}' ({})", c.name, c.driver.display_name()))
+                                        .unwrap_or_else(|| "the selected target database".to_string());
+                                    this.child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .items_center()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(theme.warning.opacity(0.12))
+                                            .border_1()
+                                            .border_color(theme.warning.opacity(0.4))
+                                            .child(shadcn_badge("WIPE FIRST", BadgeTone::Warning, cx))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(theme.foreground)
+                                                    .child(format!(
+                                                        "Target database {target_name} will be wiped clean (all existing tables, views, sequences, custom types, collections, or keys dropped) before migration starts."
+                                                    )),
+                                            ),
+                                    )
+                                }),
                         ),
                     )
                     // Objects checklist
@@ -453,6 +525,11 @@ impl Render for MigrationView {
                             .child(card_header(
                                 if self.current_object.is_empty() {
                                     "Transfer Log".to_string()
+                                } else if self.current_object.starts_with("Wiping")
+                                    || self.current_object.starts_with("Inspecting")
+                                    || self.current_object.starts_with("Finalizing")
+                                {
+                                    self.current_object.clone()
                                 } else {
                                     format!("Migrating: {}", self.current_object)
                                 },
@@ -460,7 +537,13 @@ impl Render for MigrationView {
                                 Some(
                                     shadcn_badge(
                                         format!("{} rows", self.rows_migrated),
-                                        if self.migrating { BadgeTone::Warning } else { BadgeTone::Neutral },
+                                        if self.migrating {
+                                            BadgeTone::Warning
+                                        } else if let Some((ok, _)) = &self.last_status {
+                                            if *ok { BadgeTone::Success } else { BadgeTone::Danger }
+                                        } else {
+                                            BadgeTone::Neutral
+                                        },
                                         cx,
                                     )
                                     .into_any_element(),
@@ -471,6 +554,9 @@ impl Render for MigrationView {
                                 v_flex()
                                     .p_5()
                                     .gap_4()
+                                    .when_some(self.last_status.clone(), |this, (ok, msg)| {
+                                        this.child(status_banner(ok, msg, cx))
+                                    })
                                     .child(
                                         div()
                                             .w_full()
@@ -487,7 +573,9 @@ impl Render for MigrationView {
                                     )
                                     .child(
                                         div()
-                                            .max_h(px(200.))
+                                            .w_full()
+                                            .min_w_0()
+                                            .max_h(px(240.))
                                             .overflow_y_scrollbar()
                                             .p_3()
                                             .rounded_md()

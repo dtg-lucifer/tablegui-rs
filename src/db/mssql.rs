@@ -302,6 +302,16 @@ pub async fn execute_query(
             .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
             .unwrap_or_default();
         if columns.is_empty() {
+            if !is_mutating_sql(sql) {
+                return Ok(QueryResult {
+                    columns: Vec::new(),
+                    column_types: Vec::new(),
+                    rows: Vec::new(),
+                    affected_rows: None,
+                    elapsed_ms: start.elapsed().as_millis(),
+                    message: Some("0 row(s)".to_string()),
+                });
+            }
             return Ok(QueryResult::empty_message("OK", start.elapsed().as_millis()));
         }
         let column_types = vec!["mssql".to_string(); columns.len()];

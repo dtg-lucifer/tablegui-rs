@@ -251,7 +251,7 @@ pub async fn fetch_rows(
         sql.push_str(o);
     }
     sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
-    execute_query(config, &sql, false, Some(limit)).await
+    execute_query_internal(config, &sql, false, Some(limit), true).await
 }
 
 pub async fn execute_query(
@@ -259,6 +259,18 @@ pub async fn execute_query(
     query: &str,
     read_only: bool,
     max_rows: Option<usize>,
+) -> Result<QueryResult> {
+    let trimmed = query.trim();
+    let inspect_types = !is_mutating_sql(trimmed) && !trimmed.trim_end_matches(';').contains(';');
+    execute_query_internal(config, query, read_only, max_rows, inspect_types).await
+}
+
+async fn execute_query_internal(
+    config: &ConnectionConfig,
+    query: &str,
+    read_only: bool,
+    max_rows: Option<usize>,
+    inspect_types: bool,
 ) -> Result<QueryResult> {
     let sql = query.trim();
     if sql.is_empty() {
@@ -270,6 +282,16 @@ pub async fn execute_query(
 
     let start = Instant::now();
     let client = connect_pg(config).await?;
+    let prepared_types: Option<Vec<tokio_postgres::types::Type>> = if inspect_types {
+        client
+            .prepare(sql)
+            .await
+            .ok()
+            .map(|st| st.columns().iter().map(|c| c.type_().clone()).collect())
+    } else {
+        None
+    };
+
     let messages = client
         .simple_query(sql)
         .await
@@ -282,11 +304,29 @@ pub async fn execute_query(
 
     for msg in messages {
         match msg {
+            SimpleQueryMessage::RowDescription(cols) => {
+                if columns.is_empty() {
+                    for (i, col) in cols.iter().enumerate() {
+                        columns.push(col.name().to_string());
+                        let ty_name = prepared_types
+                            .as_ref()
+                            .and_then(|ts| ts.get(i))
+                            .map(|t| t.name().to_string())
+                            .unwrap_or_else(|| "text".to_string());
+                        column_types.push(ty_name);
+                    }
+                }
+            }
             SimpleQueryMessage::Row(row) => {
                 if columns.is_empty() {
-                    for col in row.columns() {
+                    for (i, col) in row.columns().iter().enumerate() {
                         columns.push(col.name().to_string());
-                        column_types.push("text".to_string());
+                        let ty_name = prepared_types
+                            .as_ref()
+                            .and_then(|ts| ts.get(i))
+                            .map(|t| t.name().to_string())
+                            .unwrap_or_else(|| "text".to_string());
+                        column_types.push(ty_name);
                     }
                 }
                 if let Some(cap) = max_rows {
@@ -296,9 +336,10 @@ pub async fn execute_query(
                 }
                 let mut vals = Vec::with_capacity(row.len());
                 for i in 0..row.len() {
+                    let pg_ty = prepared_types.as_ref().and_then(|ts| ts.get(i));
                     let cell = match row.get(i) {
                         None => CellValue::Null,
-                        Some(s) => infer_pg_text_cell(s),
+                        Some(s) => pg_text_cell_with_type(s, pg_ty),
                     };
                     vals.push(cell);
                 }
@@ -312,6 +353,16 @@ pub async fn execute_query(
     }
 
     if columns.is_empty() {
+        if !is_mutating_sql(sql) {
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                column_types: Vec::new(),
+                rows: Vec::new(),
+                affected_rows: total_affected,
+                elapsed_ms: start.elapsed().as_millis(),
+                message: Some("0 row(s)".to_string()),
+            });
+        }
         let affected = total_affected.unwrap_or(0);
         return Ok(QueryResult {
             columns: vec!["Status".to_string(), "Affected Rows".to_string()],
@@ -336,6 +387,34 @@ pub async fn execute_query(
     })
 }
 
+fn pg_text_cell_with_type(s: &str, ty: Option<&tokio_postgres::types::Type>) -> CellValue {
+    use tokio_postgres::types::Type;
+    if let Some(t) = ty {
+        return match *t {
+            Type::BOOL => CellValue::Bool(s == "t" || s.eq_ignore_ascii_case("true")),
+            Type::INT2 | Type::INT4 | Type::INT8 => s
+                .parse::<i64>()
+                .map(CellValue::Int)
+                .unwrap_or_else(|_| CellValue::Text(s.to_string())),
+            Type::FLOAT4 | Type::FLOAT8 => s
+                .parse::<f64>()
+                .map(CellValue::Float)
+                .unwrap_or_else(|_| CellValue::Text(s.to_string())),
+            Type::JSON | Type::JSONB => CellValue::Json(s.to_string()),
+            Type::BYTEA => {
+                if let Some(hex_str) = s.strip_prefix("\\x") {
+                    if let Ok(bytes) = hex::decode(hex_str) {
+                        return CellValue::Bytes(bytes);
+                    }
+                }
+                CellValue::Text(s.to_string())
+            }
+            _ => CellValue::Text(s.to_string()),
+        };
+    }
+    infer_pg_text_cell(s)
+}
+
 fn infer_pg_text_cell(s: &str) -> CellValue {
     if s == "t" {
         return CellValue::Bool(true);
@@ -343,8 +422,13 @@ fn infer_pg_text_cell(s: &str) -> CellValue {
     if s == "f" {
         return CellValue::Bool(false);
     }
-    if let Ok(i) = s.parse::<i64>() {
-        return CellValue::Int(i);
+    let has_leading_zero = (s.starts_with('0') && s.len() > 1)
+        || (s.starts_with("-0") && s.len() > 2)
+        || s.starts_with('+');
+    if !has_leading_zero {
+        if let Ok(i) = s.parse::<i64>() {
+            return CellValue::Int(i);
+        }
     }
     if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
         if serde_json::from_str::<serde_json::Value>(s).is_ok() {
