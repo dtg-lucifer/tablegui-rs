@@ -184,6 +184,18 @@ impl ConnectionConfig {
     pub fn primary_tag(&self) -> Option<&str> {
         self.tags.first().map(|s| s.as_str()).filter(|s| !s.is_empty())
     }
+
+    pub fn same_endpoint(&self, other: &Self) -> bool {
+        self.driver == other.driver
+            && self.host == other.host
+            && self.port == other.port
+            && self.username == other.username
+            && self.password == other.password
+            && self.database == other.database
+            && self.ssl_mode == other.ssl_mode
+            && self.read_only == other.read_only
+            && self.bootstrap_commands == other.bootstrap_commands
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

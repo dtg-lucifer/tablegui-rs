@@ -12,7 +12,7 @@ use crate::ui::components::{
     BadgeTone, btn_danger, btn_icon, btn_outline, btn_primary, card_header, empty_state,
     segmented_bar, segmented_tab, shadcn_badge, status_banner, ui_card,
 };
-use crate::ui::theme::parse_hex_hsla;
+use crate::ui::theme::{mono_text_size, parse_hex_hsla};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{
@@ -465,7 +465,7 @@ impl TableDelegate for ResultTableDelegate {
                     .flex_1()
                     .truncate()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
+                    .text_size(mono_text_size(cx.theme()))
                     .when(is_null, |this| this.text_color(self.null_color).italic())
                     .child(display),
             );
@@ -1571,6 +1571,7 @@ impl Render for ConnectionWorkspace {
         }
         let theme = cx.theme().colors;
         let mono_font = cx.theme().mono_font_family.clone();
+        let mono_size = mono_text_size(cx.theme());
         let self_entity = cx.entity();
         let obj_count = self.filtered_objects.len();
 
@@ -2231,7 +2232,7 @@ impl Render for ConnectionWorkspace {
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(mono_size)
                                                 .font_family(mono_font.clone())
                                                 .when(is_null, |this| {
                                                     this.text_color(theme.muted_foreground).italic()
@@ -2391,7 +2392,7 @@ impl Render for ConnectionWorkspace {
                                                 .hover(|s| s.bg(theme.table_hover))
                                                 .border_b_1()
                                                 .border_color(theme.table_row_border)
-                                                .text_xs()
+                                                .text_size(mono_size)
                                                 .font_family(mono_font.clone())
                                                 .child(div().w(px(200.)).child(col.name.clone()))
                                                 .child(
@@ -2445,7 +2446,7 @@ impl Render for ConnectionWorkspace {
                                                 } else {
                                                     theme.table
                                                 })
-                                                .text_xs()
+                                                .text_size(mono_size)
                                                 .font_family(mono_font.clone())
                                                 .child(
                                                     div()
@@ -2501,6 +2502,7 @@ impl Render for ConnectionWorkspace {
                                                 .child(
                                                     div()
                                                         .flex_1()
+                                                        .text_size(mono_size)
                                                         .font_family(mono_font.clone())
                                                         .text_color(theme.muted_foreground)
                                                         .child(idx.columns.clone()),
@@ -2674,6 +2676,7 @@ impl Render for ConnectionWorkspace {
                                                     .readonly(true)
                                                     .appearance(false)
                                                     .bordered(false)
+                                                    .text_size(mono_size)
                                                     .h(px(304.)),
                                             ),
                                     ),
@@ -2743,6 +2746,7 @@ impl Render for ConnectionWorkspace {
                                                 div()
                                                     .flex_1()
                                                     .truncate()
+                                                    .text_size(mono_size)
                                                     .font_family(mono_font.clone())
                                                     .child(h.query.replace('\n', " ")),
                                             )
@@ -2798,7 +2802,12 @@ impl Render for ConnectionWorkspace {
                                 ),
                             )
                         })
-                        .child(Editor::new(&self.sql_editor).h(px(206.)).bordered(true)),
+                        .child(
+                            Editor::new(&self.sql_editor)
+                                .h(px(206.))
+                                .bordered(true)
+                                .text_size(mono_size),
+                        ),
                 )
                 .child(
                     div()

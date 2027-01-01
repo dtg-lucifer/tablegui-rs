@@ -5,7 +5,7 @@ use crate::ui::components::{
     BadgeTone, btn_outline, btn_primary, card_header, driver_badge, empty_state, section_heading,
     shadcn_badge, ui_card,
 };
-use crate::ui::theme::parse_hex_hsla;
+use crate::ui::theme::{mono_text_size, parse_hex_hsla};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -495,7 +495,7 @@ impl Render for MigrationView {
                                             .border_1()
                                             .border_color(theme.border)
                                             .font_family(theme.mono_font_family.clone())
-                                            .text_xs()
+                                            .text_size(mono_text_size(&theme))
                                             .child(if self.logs.is_empty() {
                                                 "Ready. Select source & target connections and click '1. Load Objects'.".to_string()
                                             } else {

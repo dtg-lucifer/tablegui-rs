@@ -353,19 +353,26 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Focus existing tab if already open for the same connection ID
+        let page_size = self.settings.page_size;
+        // Focus existing tab if already open for the same connection ID; recreate if endpoint changed
         if let Some(existing) = self
             .open_tabs
-            .iter()
+            .iter_mut()
             .find(|t| t.connection.id == conn.id)
         {
+            let same_endpoint = existing.connection.same_endpoint(&conn);
+            existing.connection = conn.clone();
+            if !same_endpoint {
+                let tid = existing.tab_id.clone();
+                existing.workspace =
+                    cx.new(|cx| ConnectionWorkspace::new(tid, conn, page_size, window, cx));
+            }
             self.active_page = ActivePage::Workspace(existing.tab_id.clone());
             cx.notify();
             return;
         }
 
         let tab_id = Uuid::new_v4().to_string();
-        let page_size = self.settings.page_size;
         let tid = tab_id.clone();
         let cfg = conn.clone();
         let workspace = cx.new(|cx| ConnectionWorkspace::new(tid, cfg, page_size, window, cx));
@@ -745,8 +752,18 @@ impl Render for AppShell {
                 div().px_2().child(
                     btn_icon("nav-new-tab", AssetIcon::Plus)
                         .xs()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.active_page = ActivePage::Connections;
+                            if let Some(cm) = &this.conn_manager {
+                                cm.update(cx, |cm, cx| {
+                                    cm.create_new_connection(
+                                        crate::models::DbDriver::Postgres,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
                             cx.notify();
                         })),
                 ),

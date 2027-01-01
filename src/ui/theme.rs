@@ -1,8 +1,13 @@
 use crate::models::{AppSettings, ThemePreset};
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, SharedString, px, rgb};
+use gpui_kit::{App, Hsla, Pixels, SharedString, px, rgb};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+/// Monospace text size scaled to match the app's `text_xs()` tier (`0.75 * mono_font_size`).
+pub fn mono_text_size(theme: &Theme) -> Pixels {
+    px((f32::from(theme.mono_font_size) * 0.75).max(8.0))
+}
 
 pub fn parse_hex_hsla(hex: &str) -> Hsla {
     let clean = hex.trim().trim_start_matches('#');

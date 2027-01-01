@@ -4,6 +4,7 @@ use crate::ui::components::{
     BadgeTone, btn_outline, btn_primary, card_header, form_field, section_heading, setting_row,
     shadcn_badge, status_banner, ui_card,
 };
+use crate::ui::theme::mono_text_size;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -340,7 +341,7 @@ impl Render for McpView {
                                     .border_1()
                                     .border_color(theme.border)
                                     .font_family(theme.mono_font_family.clone())
-                                    .text_xs()
+                                    .text_size(mono_text_size(&theme))
                                     .child(config_json),
                             )
                             .when_some(self.status_msg.clone(), |this, m| {
@@ -365,7 +366,7 @@ impl Render for McpView {
                             .children(logs.into_iter().rev().map(|entry| {
                                 h_flex()
                                     .gap_2()
-                                    .text_xs()
+                                    .text_size(mono_text_size(&theme))
                                     .font_family(theme.mono_font_family.clone())
                                     .child(
                                         div()

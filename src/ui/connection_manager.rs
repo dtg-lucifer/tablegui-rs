@@ -332,7 +332,22 @@ impl ConnectionManagerView {
         c
     }
 
-    fn create_new_connection(
+    fn begin_new_draft(
+        &mut self,
+        conn: ConnectionConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_id = None;
+        self.selected_ids.clear();
+        self.selection_anchor = None;
+        self.password_visible = false;
+        self.password_input
+            .update(cx, |state, cx| state.set_masked(true, window, cx));
+        self.load_draft_into_inputs(&conn, window, cx);
+    }
+
+    pub fn create_new_connection(
         &mut self,
         driver: DbDriver,
         group_override: Option<String>,
@@ -343,8 +358,7 @@ impl ConnectionManagerView {
         if let Some(g) = group_override {
             conn.group = g;
         }
-        self.selected_id = None;
-        self.load_draft_into_inputs(&conn, window, cx);
+        self.begin_new_draft(conn, window, cx);
     }
 
     fn duplicate_connection(
@@ -442,6 +456,12 @@ impl ConnectionManagerView {
     }
 
     fn switch_driver(&mut self, driver: DbDriver, window: &mut Window, cx: &mut Context<Self>) {
+        // Detach from any existing saved connection when switching engines so we never
+        // overwrite an existing saved connection (e.g. Postgres) with a different engine.
+        if self.selected_id.is_some() && self.draft.driver != driver {
+            self.begin_new_draft(ConnectionConfig::new(driver), window, cx);
+            return;
+        }
         let mut conn = self.sync_inputs_to_draft(cx);
         conn.driver = driver;
         conn.port = driver.default_port();
@@ -504,8 +524,7 @@ impl ConnectionManagerView {
                     match db::parse_connection_url(&raw) {
                         Ok(cfg) => {
                             view_ok.update(cx, |this, cx| {
-                                this.selected_id = None;
-                                this.load_draft_into_inputs(&cfg, window, cx);
+                                this.begin_new_draft(cfg, window, cx);
                                 this.test_status = Some((
                                     true,
                                     "Imported URL into form. Review and click Save or Connect.".into(),
@@ -540,8 +559,7 @@ impl ConnectionManagerView {
                                 match db::parse_connection_url(&raw) {
                                     Ok(cfg) => {
                                         view_btn.update(cx, |this, cx| {
-                                            this.selected_id = None;
-                                            this.load_draft_into_inputs(&cfg, window, cx);
+                                            this.begin_new_draft(cfg, window, cx);
                                             this.test_status = Some((
                                                 true,
                                                 "Imported URL into form. Review and click Save or Connect.".into(),

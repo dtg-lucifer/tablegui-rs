@@ -5,6 +5,7 @@ use crate::models::{EncryptionMethod, VaultData};
 use crate::ui::components::{
     btn_outline, btn_primary, card_header, section_heading, status_banner, ui_card,
 };
+use crate::ui::theme::mono_text_size;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
@@ -615,7 +616,7 @@ impl Render for VaultGateView {
                         .py_1p5()
                         .rounded_md()
                         .bg(theme.muted)
-                        .text_xs()
+                        .text_size(mono_text_size(&theme))
                         .font_family(theme.mono_font_family.clone())
                         .truncate()
                         .child(format!("Public Key (hex): {}", self.ed25519_pub_hex)),
