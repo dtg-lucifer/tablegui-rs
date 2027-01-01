@@ -89,23 +89,83 @@ pub async fn test_connection(config: ConnectionConfig) -> Result<String> {
     .await
 }
 
-pub async fn list_objects(config: ConnectionConfig) -> Result<Vec<DbObject>> {
-    run_on_tokio(async move {
-        match config.driver {
-            DbDriver::Postgres | DbDriver::CockroachDb => postgres::list_objects(&config).await,
-            DbDriver::Sqlite => sqlite::list_objects(&config).await,
-            DbDriver::MongoDb => mongo::list_objects(&config).await,
-            DbDriver::Redis => redis_db::list_objects(&config).await,
-            DbDriver::MySql | DbDriver::MariaDb => mysql::list_objects(&config).await,
-            DbDriver::SqlServer => mssql::list_objects(&config).await,
-            DbDriver::Cassandra => cassandra::list_objects(&config).await,
-            DbDriver::DynamoDb => dynamodb::list_objects(&config).await,
-            DbDriver::ClickHouse
-            | DbDriver::DuckDb
-            | DbDriver::Oracle
-            | DbDriver::BigQuery
-            | DbDriver::Snowflake => cloud_http::list_objects(&config).await,
+async fn list_schemas_inner(config: &ConnectionConfig) -> Result<Vec<String>> {
+    match config.driver {
+        DbDriver::Postgres | DbDriver::CockroachDb => postgres::list_schemas(config).await,
+        DbDriver::SqlServer => mssql::list_schemas(config).await,
+        DbDriver::DuckDb | DbDriver::BigQuery | DbDriver::Snowflake => {
+            cloud_http::list_schemas(config).await
         }
+        _ => Ok(Vec::new()),
+    }
+}
+
+async fn list_objects_inner(config: &ConnectionConfig) -> Result<Vec<DbObject>> {
+    match config.driver {
+        DbDriver::Postgres | DbDriver::CockroachDb => postgres::list_objects(config).await,
+        DbDriver::Sqlite => sqlite::list_objects(config).await,
+        DbDriver::MongoDb => mongo::list_objects(config).await,
+        DbDriver::Redis => redis_db::list_objects(config).await,
+        DbDriver::MySql | DbDriver::MariaDb => mysql::list_objects(config).await,
+        DbDriver::SqlServer => mssql::list_objects(config).await,
+        DbDriver::Cassandra => cassandra::list_objects(config).await,
+        DbDriver::DynamoDb => dynamodb::list_objects(config).await,
+        DbDriver::ClickHouse
+        | DbDriver::DuckDb
+        | DbDriver::Oracle
+        | DbDriver::BigQuery
+        | DbDriver::Snowflake => cloud_http::list_objects(config).await,
+    }
+}
+
+/// Merge explicitly discovered schemas with schemas referenced by loaded objects,
+/// keeping the engine's conventional default schema first and sorting the rest.
+pub fn merge_schemas(
+    driver: DbDriver,
+    fetched_schemas: Vec<String>,
+    objects: &[DbObject],
+) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for s in fetched_schemas {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_string());
+        }
+    }
+    for obj in objects {
+        if let Some(s) = &obj.schema {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                set.insert(trimmed.to_string());
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(set.len());
+    if let Some(def) = driver.default_schema() {
+        if set.remove(def) {
+            out.push(def.to_string());
+        }
+    }
+    out.extend(set);
+    out
+}
+
+pub async fn list_objects(config: ConnectionConfig) -> Result<Vec<DbObject>> {
+    run_on_tokio(async move { list_objects_inner(&config).await }).await
+}
+
+pub async fn list_objects_and_schemas(
+    config: ConnectionConfig,
+) -> Result<(Vec<DbObject>, Vec<String>)> {
+    run_on_tokio(async move {
+        let objects = list_objects_inner(&config).await?;
+        let schemas = if config.driver.supports_schemas() {
+            let fetched = list_schemas_inner(&config).await.unwrap_or_default();
+            merge_schemas(config.driver, fetched, &objects)
+        } else {
+            Vec::new()
+        };
+        Ok((objects, schemas))
     })
     .await
 }
@@ -294,13 +354,21 @@ pub async fn update_cell(
             }
             DbDriver::Redis => anyhow::bail!("Inline cell editing is not supported for Redis here; use the command editor"),
             _ => {
+                let tbl = match (&config.driver, &object.schema) {
+                    (DbDriver::Oracle, _) => format!("\"{}\"", object.name.replace('"', "\"\"")),
+                    (_, Some(s)) if !s.is_empty() && s != "main" => format!(
+                        "\"{}\".\"{}\"",
+                        s.replace('"', "\"\""),
+                        object.name.replace('"', "\"\"")
+                    ),
+                    _ => format!("\"{}\"", object.name.replace('"', "\"\"")),
+                };
                 let val_lit = new_val
                     .as_deref()
                     .map(|s| format!("'{}'", s.replace('\'', "''")))
                     .unwrap_or_else(|| "NULL".to_string());
                 let sql = format!(
-                    "UPDATE \"{}\" SET \"{}\" = {} WHERE \"{}\" = {}",
-                    object.name.replace('"', "\"\""),
+                    "UPDATE {tbl} SET \"{}\" = {} WHERE \"{}\" = {}",
                     target_col.replace('"', "\"\""),
                     val_lit,
                     pk_col.replace('"', "\"\""),
@@ -333,9 +401,17 @@ pub async fn delete_row(
             DbDriver::DynamoDb => dynamodb::delete_row(&config, &object, &pk_col, &pk_val).await,
             DbDriver::Redis => redis_db::delete_key(&config, &object.name).await,
             _ => {
+                let tbl = match (&config.driver, &object.schema) {
+                    (DbDriver::Oracle, _) => format!("\"{}\"", object.name.replace('"', "\"\"")),
+                    (_, Some(s)) if !s.is_empty() && s != "main" => format!(
+                        "\"{}\".\"{}\"",
+                        s.replace('"', "\"\""),
+                        object.name.replace('"', "\"\"")
+                    ),
+                    _ => format!("\"{}\"", object.name.replace('"', "\"\"")),
+                };
                 let sql = format!(
-                    "DELETE FROM \"{}\" WHERE \"{}\" = {}",
-                    object.name.replace('"', "\"\""),
+                    "DELETE FROM {tbl} WHERE \"{}\" = {}",
                     pk_col.replace('"', "\"\""),
                     pk_val.as_sql_literal()
                 );
@@ -372,7 +448,11 @@ pub async fn truncate_object(config: ConnectionConfig, object: DbObject) -> Resu
     }
     let quoted = format!("\"{}\"", object.name.replace('"', "\"\""));
     let query = match config.driver {
-        DbDriver::Postgres | DbDriver::CockroachDb | DbDriver::ClickHouse => {
+        DbDriver::Postgres
+        | DbDriver::CockroachDb
+        | DbDriver::ClickHouse
+        | DbDriver::Snowflake
+        | DbDriver::BigQuery => {
             let full = match &object.schema {
                 Some(s) if !s.is_empty() => {
                     format!("\"{}\".{quoted}", s.replace('"', "\"\""))
@@ -380,6 +460,26 @@ pub async fn truncate_object(config: ConnectionConfig, object: DbObject) -> Resu
                 _ => quoted,
             };
             format!("TRUNCATE TABLE {full};")
+        }
+        DbDriver::SqlServer => {
+            let full = match &object.schema {
+                Some(s) if !s.is_empty() => format!(
+                    "[{}].[{}]",
+                    s.replace(']', "]]"),
+                    object.name.replace(']', "]]")
+                ),
+                _ => format!("[{}]", object.name.replace(']', "]]")),
+            };
+            format!("TRUNCATE TABLE {full};")
+        }
+        DbDriver::DuckDb => {
+            let full = match &object.schema {
+                Some(s) if !s.is_empty() && s != "main" => {
+                    format!("\"{}\".{quoted}", s.replace('"', "\"\""))
+                }
+                _ => quoted,
+            };
+            format!("DELETE FROM {full};")
         }
         DbDriver::MySql | DbDriver::MariaDb => {
             let full = match &object.schema {
@@ -406,12 +506,28 @@ pub async fn drop_object(config: ConnectionConfig, object: DbObject) -> Result<(
         "TABLE"
     };
     let query = match config.driver {
-        DbDriver::Postgres | DbDriver::CockroachDb | DbDriver::ClickHouse => {
+        DbDriver::Postgres
+        | DbDriver::CockroachDb
+        | DbDriver::ClickHouse
+        | DbDriver::DuckDb
+        | DbDriver::Snowflake
+        | DbDriver::BigQuery => {
             let full = match &object.schema {
                 Some(s) if !s.is_empty() => {
                     format!("\"{}\".{quoted}", s.replace('"', "\"\""))
                 }
                 _ => quoted,
+            };
+            format!("DROP {kind} {full};")
+        }
+        DbDriver::SqlServer => {
+            let full = match &object.schema {
+                Some(s) if !s.is_empty() => format!(
+                    "[{}].[{}]",
+                    s.replace(']', "]]"),
+                    object.name.replace(']', "]]")
+                ),
+                _ => format!("[{}]", object.name.replace(']', "]]")),
             };
             format!("DROP {kind} {full};")
         }
@@ -608,5 +724,49 @@ mod tests {
             let parsed = parse_connection_url(&url).unwrap();
             assert_eq!(parsed.driver, drv);
         }
+    }
+
+    #[test]
+    fn supports_schemas_only_for_schema_capable_engines() {
+        assert!(DbDriver::Postgres.supports_schemas());
+        assert!(DbDriver::CockroachDb.supports_schemas());
+        assert!(DbDriver::SqlServer.supports_schemas());
+        assert!(DbDriver::DuckDb.supports_schemas());
+        assert!(DbDriver::Snowflake.supports_schemas());
+        assert!(DbDriver::BigQuery.supports_schemas());
+
+        assert!(!DbDriver::Sqlite.supports_schemas());
+        assert!(!DbDriver::MySql.supports_schemas());
+        assert!(!DbDriver::MariaDb.supports_schemas());
+        assert!(!DbDriver::MongoDb.supports_schemas());
+        assert!(!DbDriver::Redis.supports_schemas());
+        assert!(!DbDriver::Cassandra.supports_schemas());
+        assert!(!DbDriver::ClickHouse.supports_schemas());
+        assert!(!DbDriver::DynamoDb.supports_schemas());
+        assert!(!DbDriver::Oracle.supports_schemas());
+    }
+
+    #[test]
+    fn merge_schemas_puts_default_first_and_merges_object_schemas() {
+        let objs = vec![
+            DbObject {
+                name: "events".into(),
+                schema: Some("analytics".into()),
+                kind: "table".into(),
+                row_estimate: None,
+            },
+            DbObject {
+                name: "users".into(),
+                schema: Some("public".into()),
+                kind: "table".into(),
+                row_estimate: None,
+            },
+        ];
+        let merged = merge_schemas(
+            DbDriver::Postgres,
+            vec!["billing".into(), "public".into(), " ".into()],
+            &objs,
+        );
+        assert_eq!(merged, vec!["public", "analytics", "billing"]);
     }
 }

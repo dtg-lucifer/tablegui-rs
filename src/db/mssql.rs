@@ -96,6 +96,31 @@ pub async fn test_connection(config: &ConnectionConfig) -> Result<String> {
     Ok(format!("Connected: {ver}"))
 }
 
+pub async fn list_schemas(config: &ConnectionConfig) -> Result<Vec<String>> {
+    let mut client = connect_mssql(config).await?;
+    let rows = client
+        .query(
+            "SELECT name
+             FROM sys.schemas
+             WHERE name NOT IN (
+                 'sys', 'INFORMATION_SCHEMA', 'guest',
+                 'db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin',
+                 'db_backupoperator', 'db_datareader', 'db_datawriter',
+                 'db_denydatareader', 'db_denydatawriter'
+             )
+             ORDER BY CASE WHEN name = 'dbo' THEN 0 ELSE 1 END, name",
+            &[],
+        )
+        .await?
+        .into_first_result()
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.get::<&str, _>(0).map(|s| s.to_string()))
+        .collect())
+}
+
 pub async fn list_objects(config: &ConnectionConfig) -> Result<Vec<DbObject>> {
     let mut client = connect_mssql(config).await?;
     let rows = client
