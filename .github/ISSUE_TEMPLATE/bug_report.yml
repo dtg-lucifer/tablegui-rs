@@ -1,0 +1,116 @@
+name: Bug Report
+description: Report a crash, UI glitch, driver error, or platform-specific issue in rstablegui
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug in **rstablegui**! Please fill out the details below so we can reproduce and fix the issue quickly.
+        > **Note:** Never paste real database passwords, connection URIs with credentials, or private SSH/GPG keys.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear and concise description of what happened.
+      placeholder: e.g., Opening a table with a Geometry column crashes the grid view...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps to trigger the behavior.
+      value: |
+        1. Launch rstablegui and unlock the vault
+        2. Connect to '...'
+        3. Click on '...'
+        4. Observe error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (X11)
+        - Linux (Wayland)
+        - Windows 11
+        - Windows 10
+        - macOS (source build)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: os_details
+    attributes:
+      label: OS / Distro & GPU / Display Server details
+      description: Useful for GPUI rendering or font/windowing issues.
+      placeholder: e.g., Arch Linux (Hyprland), Fedora 41 (GNOME), Windows 11 23H2
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Installation Method
+      options:
+        - Quick install script (install.sh / install.bat)
+        - GitHub Release archive (.tar.gz / .zip)
+        - Built from source (cargo build / scripts/build.sh)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: rstablegui Version / Commit
+      description: Version from Cargo.toml, release tag, or git commit hash.
+      placeholder: e.g., v0.4.0 or commit abc1234
+    validations:
+      required: true
+
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Database Engine (if applicable)
+      multiple: true
+      options:
+        - N/A (UI / Vault / Settings / MCP / Installer)
+        - PostgreSQL
+        - SQLite
+        - MySQL / MariaDB
+        - CockroachDB
+        - ClickHouse
+        - DuckDB
+        - Microsoft SQL Server
+        - Oracle
+        - MongoDB
+        - Redis
+        - Cassandra
+        - DynamoDB
+        - BigQuery
+        - Snowflake
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Error Output
+      description: Paste any terminal output, panic backtrace (`RUST_BACKTRACE=1`), or error toast text.
+      render: shell
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or Additional Context
+      description: Drag and drop screenshots or add any extra details (e.g., table schema, driver selected).
