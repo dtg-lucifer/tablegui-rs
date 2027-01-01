@@ -9,14 +9,16 @@ Supports **PostgreSQL**, **SQLite**, **MongoDB**, and **Redis** with hardware-ac
 ## Screenshots
 
 ### Connection Manager & Folder Organization
-Ungrouped connections start outside folders and can be organized via `Shift+Click` range multi-select and drag-and-drop into folders.
+Organize PostgreSQL, SQLite, MongoDB, and Redis connections into collapsible folders with tags, custom tab colors, `Shift+Click` range multi-select, drag-and-drop grouping, and live connection testing.
 
 ![Connections Manager](docs/screenshots/connections.png)
 
-### First-Launch Encrypted Vault Setup
-Credentials and connection details are encrypted on disk (`0600`) using your choice of **OpenSSH Ed25519**, **GnuPG**, or **Manual Ed25519** cryptography.
+### Workspace, Data Browser & Foreign-Key Drill-Down
+Virtualized data grid with Zed-style colored tabs, clickable foreign-key chips (`->`), stacked **Foreign Key Inspector** sidebar, and bottom inline cell editing.
 
-![Vault Encryption Setup](docs/screenshots/vault-setup.png)
+![PostgreSQL Data Browser & FK Drill-Down](docs/screenshots/postgres-data-fk.png)
+
+> **More Screenshots:** View the full gallery covering **First-Launch Vault Setup**, **URL Import**, **PII Safe Mode**, **Structure & Schema Health Advisor**, **Codegen**, **SQL Editor & EXPLAIN**, **Redis Multi-Type Browser**, **Command Palette**, **Database Migration**, and **Settings & Embedded MCP Server** in **[GALLERY.md](GALLERY.md)**.
 
 ---
 
