@@ -99,9 +99,6 @@ pub async fn list_schemas(config: &ConnectionConfig) -> Result<Vec<String>> {
         .query(
             "SELECT nspname
              FROM pg_namespace
-             WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'crdb_internal')
-               AND nspname NOT LIKE 'pg_temp_%'
-               AND nspname NOT LIKE 'pg_toast_temp_%'
              ORDER BY CASE WHEN nspname = 'public' THEN 0 ELSE 1 END, nspname",
             &[],
         )
@@ -110,6 +107,7 @@ pub async fn list_schemas(config: &ConnectionConfig) -> Result<Vec<String>> {
     Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
 }
 
+/// Lists user-schema tables and views (excluding system catalogs), used by migration and audit workflows.
 pub async fn list_objects(config: &ConnectionConfig) -> Result<Vec<DbObject>> {
     let client = connect_pg(config).await?;
     let rows = client
@@ -145,6 +143,52 @@ pub async fn list_objects(config: &ConnectionConfig) -> Result<Vec<DbObject>> {
     Ok(out)
 }
 
+fn pg_object_from_relkind(schema: String, name: String, relkind: &str, est_rows: i64) -> DbObject {
+    let is_view = matches!(relkind, "v" | "m");
+    DbObject {
+        name,
+        schema: Some(schema),
+        kind: if is_view {
+            "view".to_string()
+        } else {
+            "table".to_string()
+        },
+        row_estimate: (relkind != "v" && est_rows >= 0).then_some(est_rows),
+    }
+}
+
+/// Lists every table-like relation and view across all schemas, including `pg_catalog`,
+/// `information_schema`, `pg_toast`, materialized views, partitioned tables, and foreign tables.
+pub async fn list_all_objects(config: &ConnectionConfig) -> Result<Vec<DbObject>> {
+    let client = connect_pg(config).await?;
+    let rows = client
+        .query(
+            "SELECT n.nspname AS table_schema,
+                    c.relname AS table_name,
+                    c.relkind::text AS relkind,
+                    COALESCE(c.reltuples::bigint, -1) AS est_rows
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 't')
+             ORDER BY CASE WHEN n.nspname = 'public' THEN 0 ELSE 1 END,
+                      n.nspname,
+                      CASE WHEN c.relkind IN ('v', 'm') THEN 1 ELSE 0 END,
+                      c.relname",
+            &[],
+        )
+        .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let schema: String = row.get(0);
+        let name: String = row.get(1);
+        let relkind: String = row.get(2);
+        let est: i64 = row.get(3);
+        out.push(pg_object_from_relkind(schema, name, &relkind, est));
+    }
+    Ok(out)
+}
+
 pub async fn describe_object(
     config: &ConnectionConfig,
     object: &DbObject,
@@ -172,7 +216,7 @@ pub async fn describe_object(
         )
         .await?;
 
-    let columns = rows
+    let mut columns: Vec<TableColumnInfo> = rows
         .into_iter()
         .map(|r| {
             let nullable_str: String = r.get(2);
@@ -185,6 +229,50 @@ pub async fn describe_object(
             }
         })
         .collect();
+
+    // Fallback to pg_attribute for relations omitted by information_schema.columns (e.g. materialized views, TOAST tables).
+    if columns.is_empty() {
+        let attr_rows = client
+            .query(
+                "SELECT a.attname,
+                        pg_catalog.format_type(a.atttypid, a.atttypmod),
+                        NOT a.attnotnull,
+                        pg_catalog.pg_get_expr(ad.adbin, ad.adrelid),
+                        COALESCE(
+                            EXISTS (
+                                SELECT 1
+                                FROM pg_index idx
+                                WHERE idx.indrelid = cls.oid
+                                  AND idx.indisprimary
+                                  AND a.attnum = ANY(idx.indkey)
+                            ),
+                            false
+                        ) AS is_pk
+                 FROM pg_class cls
+                 JOIN pg_namespace ns ON ns.oid = cls.relnamespace
+                 JOIN pg_attribute a ON a.attrelid = cls.oid
+                 LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+                 WHERE ns.nspname = $1
+                   AND cls.relname = $2
+                   AND a.attnum > 0
+                   AND NOT a.attisdropped
+                 ORDER BY a.attnum",
+                &[&schema, &object.name],
+            )
+            .await
+            .unwrap_or_default();
+
+        columns = attr_rows
+            .into_iter()
+            .map(|r| TableColumnInfo {
+                name: r.get(0),
+                data_type: r.get(1),
+                nullable: r.get(2),
+                default_value: r.get(3),
+                is_primary_key: r.get(4),
+            })
+            .collect();
+    }
 
     let idx_rows = client
         .query(
@@ -970,6 +1058,30 @@ fn pg_sample_literal(
 mod tests {
     use super::*;
     use crate::models::DbDriver;
+
+    #[test]
+    fn pg_object_from_relkind_maps_tables_and_views() {
+        let tbl = pg_object_from_relkind("pg_catalog".into(), "pg_class".into(), "r", 420);
+        assert_eq!(tbl.kind, "table");
+        assert_eq!(tbl.schema.as_deref(), Some("pg_catalog"));
+        assert_eq!(tbl.row_estimate, Some(420));
+
+        let part = pg_object_from_relkind("public".into(), "events".into(), "p", 10);
+        assert_eq!(part.kind, "table");
+        assert_eq!(part.row_estimate, Some(10));
+
+        let toast = pg_object_from_relkind("pg_toast".into(), "pg_toast_1234".into(), "t", 0);
+        assert_eq!(toast.kind, "table");
+        assert_eq!(toast.row_estimate, Some(0));
+
+        let view = pg_object_from_relkind("information_schema".into(), "tables".into(), "v", 0);
+        assert_eq!(view.kind, "view");
+        assert_eq!(view.row_estimate, None);
+
+        let matview = pg_object_from_relkind("public".into(), "mv_stats".into(), "m", 55);
+        assert_eq!(matview.kind, "view");
+        assert_eq!(matview.row_estimate, Some(55));
+    }
 
     #[test]
     #[ignore = "requires local PostgreSQL instance on localhost:5434"]

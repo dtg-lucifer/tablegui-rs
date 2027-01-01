@@ -4804,6 +4804,33 @@ mod tests {
             resolve_schema_selection(DbDriver::MySql, &schemas, &objs, None, false),
             None
         );
+
+        // When system schemas like information_schema and pg_catalog have objects and public is empty,
+        // initial selection defaults to All Schemas (None) and preserves explicit system schema picks.
+        let sys_schemas = vec![
+            "public".into(),
+            "information_schema".into(),
+            "pg_catalog".into(),
+            "pg_toast".into(),
+        ];
+        let sys_objs = vec![
+            obj("tables", Some("information_schema")),
+            obj("pg_class", Some("pg_catalog")),
+        ];
+        assert_eq!(
+            resolve_schema_selection(DbDriver::Postgres, &sys_schemas, &sys_objs, None, false),
+            None
+        );
+        assert_eq!(
+            resolve_schema_selection(
+                DbDriver::Postgres,
+                &sys_schemas,
+                &sys_objs,
+                Some("pg_catalog"),
+                true
+            ),
+            Some("pg_catalog".to_string())
+        );
     }
 
     #[test]

@@ -150,6 +150,13 @@ pub fn merge_schemas(
     out
 }
 
+async fn list_browser_objects_inner(config: &ConnectionConfig) -> Result<Vec<DbObject>> {
+    match config.driver {
+        DbDriver::Postgres | DbDriver::CockroachDb => postgres::list_all_objects(config).await,
+        _ => list_objects_inner(config).await,
+    }
+}
+
 pub async fn list_objects(config: ConnectionConfig) -> Result<Vec<DbObject>> {
     run_on_tokio(async move { list_objects_inner(&config).await }).await
 }
@@ -158,7 +165,7 @@ pub async fn list_objects_and_schemas(
     config: ConnectionConfig,
 ) -> Result<(Vec<DbObject>, Vec<String>)> {
     run_on_tokio(async move {
-        let objects = list_objects_inner(&config).await?;
+        let objects = list_browser_objects_inner(&config).await?;
         let schemas = if config.driver.supports_schemas() {
             let fetched = list_schemas_inner(&config).await.unwrap_or_default();
             merge_schemas(config.driver, fetched, &objects)
