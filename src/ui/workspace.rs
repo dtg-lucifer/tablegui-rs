@@ -14,7 +14,7 @@ use crate::ui::components::{
     BadgeTone, btn_danger, btn_icon, btn_outline, btn_primary, card_header, empty_state,
     segmented_bar, segmented_tab, shadcn_badge, status_banner, ui_card,
 };
-use crate::ui::er_diagram::{self, ErDiagramState};
+use crate::ui::er_diagram::{self, ErAction, ErDiagramState};
 use crate::ui::theme::{mono_text_size, parse_hex_hsla};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -2454,6 +2454,126 @@ impl ConnectionWorkspace {
         .detach();
     }
 
+    pub fn export_er_diagram(&mut self, format: &str, cx: &mut Context<Self>) {
+        if self.er_diagram.structures.is_empty() {
+            self.er_diagram.status_message = Some((false, "No ER diagram tables loaded.".into()));
+            cx.notify();
+            return;
+        }
+        let safe_conn: String = self
+            .config
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+        let base_dir = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(std::env::temp_dir);
+
+        match format {
+            "png" => {
+                let path = base_dir.join(format!("rstablegui_er_{safe_conn}_{ts}.png"));
+                match self.er_diagram.export_png_bytes() {
+                    Ok(bytes) => match std::fs::write(&path, &bytes) {
+                        Ok(()) => {
+                            let msg = format!("Exported ER diagram PNG to {}", path.display());
+                            self.er_diagram.status_message = Some((true, msg.clone()));
+                            self.status_banner = Some((true, msg));
+                        }
+                        Err(e) => {
+                            self.er_diagram.status_message =
+                                Some((false, format!("Failed to write PNG: {e}")));
+                        }
+                    },
+                    Err(e) => {
+                        self.er_diagram.status_message =
+                            Some((false, format!("PNG export failed: {e:#}")));
+                    }
+                }
+            }
+            _ => {
+                let md = self.er_diagram.to_markdown(Some(&self.config.name));
+                cx.write_to_clipboard(ClipboardItem::new_string(md.clone()));
+                let path = base_dir.join(format!("rstablegui_er_{safe_conn}_{ts}.md"));
+                match std::fs::write(&path, &md) {
+                    Ok(()) => {
+                        let msg = format!(
+                            "Exported ER diagram Markdown (.md) to {} and copied to clipboard.",
+                            path.display()
+                        );
+                        self.er_diagram.status_message = Some((true, msg.clone()));
+                        self.status_banner = Some((true, msg));
+                    }
+                    Err(e) => {
+                        self.er_diagram.status_message = Some((
+                            true,
+                            format!("Copied ER Markdown to clipboard (file write skipped: {e})."),
+                        ));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn handle_er_action(&mut self, action: ErAction, cx: &mut Context<Self>) {
+        match action {
+            ErAction::Reload => self.load_er_diagram(cx),
+            ErAction::SelectTable(sel) => {
+                self.er_diagram.selected_table = sel;
+                self.er_diagram.dragging = None;
+                cx.notify();
+            }
+            ErAction::OpenTableData(tbl) => {
+                if let Some(obj) = self.objects.iter().find(|o| o.name == tbl).cloned() {
+                    self.mode = WorkspaceMode::Data;
+                    self.select_object(obj, cx);
+                }
+            }
+            ErAction::SetZoom(z) => {
+                self.er_diagram.zoom = z;
+                cx.notify();
+            }
+            ErAction::StartDrag {
+                table,
+                mouse_x,
+                mouse_y,
+            } => {
+                self.er_diagram.start_drag(table, mouse_x, mouse_y);
+                cx.notify();
+            }
+            ErAction::DragMove { mouse_x, mouse_y } => {
+                if self.er_diagram.dragging.is_some() {
+                    self.er_diagram.move_drag(mouse_x, mouse_y);
+                    cx.notify();
+                }
+            }
+            ErAction::EndDrag => {
+                if self.er_diagram.dragging.is_some() {
+                    self.er_diagram.end_drag();
+                    cx.notify();
+                }
+            }
+            ErAction::ResetLayout => {
+                self.er_diagram.reset_layout();
+                self.er_diagram.status_message = None;
+                cx.notify();
+            }
+            ErAction::ToggleExpandAll => {
+                self.er_diagram.toggle_expand_all();
+                cx.notify();
+            }
+            ErAction::ExportPng => self.export_er_diagram("png", cx),
+            ErAction::ExportMarkdown => self.export_er_diagram("md", cx),
+            ErAction::CopyMermaid => {
+                self.er_diagram.status_message =
+                    Some((true, "Copied Mermaid erDiagram code to clipboard.".into()));
+                cx.notify();
+            }
+        }
+    }
+
     pub fn duplicate_row_into_composer(
         &mut self,
         row_ix: usize,
@@ -3665,34 +3785,11 @@ impl Render for ConnectionWorkspace {
             }
 
             WorkspaceMode::Diagram => {
-                let ent_er1 = self_entity.clone();
-                let ent_er2 = self_entity.clone();
-                let ent_er3 = self_entity.clone();
-                let ent_er4 = self_entity.clone();
+                let ent_er = self_entity.clone();
                 er_diagram::render_er_diagram(
                     &self.er_diagram,
-                    move |_, cx| {
-                        ent_er1.update(cx, |this, cx| this.load_er_diagram(cx));
-                    },
-                    move |sel, cx| {
-                        ent_er2.update(cx, |this, cx| {
-                            this.er_diagram.selected_table = sel;
-                            cx.notify();
-                        });
-                    },
-                    move |tbl, _, cx| {
-                        ent_er3.update(cx, |this, cx| {
-                            if let Some(obj) = this.objects.iter().find(|o| o.name == tbl).cloned() {
-                                this.mode = WorkspaceMode::Data;
-                                this.select_object(obj, cx);
-                            }
-                        });
-                    },
-                    move |z, cx| {
-                        ent_er4.update(cx, |this, cx| {
-                            this.er_diagram.zoom = z;
-                            cx.notify();
-                        });
+                    move |action, _, cx| {
+                        ent_er.update(cx, |this, cx| this.handle_er_action(action, cx));
                     },
                     cx,
                 )
