@@ -73,7 +73,7 @@ Select both the target **Database Engine** and **Driver** from searchable dropdo
   - [install-windows.ps1](file:///home/piush/Prog/proj/rstablegui/scripts/install-windows.ps1): Installs `rstablegui.exe` to `%LOCALAPPDATA%\rstablegui\bin`, adds to user `PATH`, creates a Start Menu shortcut, and supports `-Uninstall`.
 - **GitHub Actions CI/CD**:
   - [ci.yml](file:///home/piush/Prog/proj/rstablegui/.github/workflows/ci.yml): Multi-OS (`ubuntu-latest`, `windows-latest`) `.desktop` validation, `cargo check`, `cargo test`, and release build verification.
-  - [release.yml](file:///home/piush/Prog/proj/rstablegui/.github/workflows/release.yml): Automated release builds packaging `rstablegui-linux-x86_64.tar.gz` and `rstablegui-windows-x86_64.zip` into a full GitHub Release named `Latest-v<Cargo.toml version>`.
+  - [release.yml](file:///home/piush/Prog/proj/rstablegui/.github/workflows/release.yml): Manual `workflow_dispatch` release builds (accepting an optional `version` input or defaulting to `Cargo.toml`) packaging `rstablegui-linux-x86_64.tar.gz` and `rstablegui-windows-x86_64.zip` into a full GitHub Release named `Latest-v<version>`.
 
 ---
 

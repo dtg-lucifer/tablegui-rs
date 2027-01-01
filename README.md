@@ -103,7 +103,7 @@ curl -fsSL https://raw.githubusercontent.com/dtg-lucifer/tablegui-rs/master/inst
 
 ### Option 2: Manual Install from GitHub Releases
 
-Every push and tagged release publishes prebuilt Linux (`x86_64`) and Windows (`x86_64`) archives to the **Releases** tab on GitHub.
+Prebuilt Linux (`x86_64`) and Windows (`x86_64`) archives are published to the **Releases** tab on GitHub.
 
 #### Linux (`.tar.gz` + `.desktop` launcher)
 ```bash
@@ -203,4 +203,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-windows.ps1 -PurgeC
 ## CI/CD Workflows
 
 - **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Validates `packaging/linux/rstablegui.desktop`, checks compilation (`cargo check --all-targets`), runs tests (`cargo test`), and verifies release builds on both `ubuntu-latest` and `windows-latest`.
-- **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)): Triggered automatically on pushes to `main`/`master` and on `v*` tags; builds `rstablegui-linux-x86_64.tar.gz` and `rstablegui-windows-x86_64.zip` and publishes them inside a full GitHub Release named `Latest-v<Cargo.toml version>`.
+- **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)): Triggered manually via `workflow_dispatch` (with an optional `version` input, falling back to `Cargo.toml` when omitted); builds `rstablegui-linux-x86_64.tar.gz` and `rstablegui-windows-x86_64.zip` and publishes them inside a full GitHub Release named `Latest-v<version>`. Normal pushes to `main`/`master` only run CI.
