@@ -1,6 +1,8 @@
+mod backup;
 mod codegen;
 mod crypto;
 mod db;
+mod keybindings;
 mod mcp;
 mod migrate;
 mod models;
@@ -12,6 +14,22 @@ use gpui_kit::{AppContext as _, Size, TaskExt as _, WindowBounds, WindowOptions,
 use ui::app::AppShell;
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--mcp-stdio") {
+        // MCP stdio transport uses stdout exclusively for JSON-RPC frames; logs go to stderr.
+        tracing_subscriber::fmt().with_writer(std::io::stderr).init();
+        let read_only_override = if args.iter().any(|a| a == "--read-only") {
+            Some(true)
+        } else {
+            None
+        };
+        if let Err(e) = mcp::run_mcp_stdio_blocking(read_only_override) {
+            eprintln!("rstablegui --mcp-stdio error: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     tracing_subscriber::fmt().init();
 
     gpui_kit::application()

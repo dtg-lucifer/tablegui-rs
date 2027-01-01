@@ -1,5 +1,6 @@
 use crate::crypto::{self, EncryptedVaultFile};
-use crate::models::{AppSettings, EncryptionMethod, ThemePreset};
+use crate::keybindings::{self, KeyAction};
+use crate::models::{AppSettings, EncryptionMethod, KeybindingsConfig, ThemePreset};
 use crate::ui::components::{
     AppButton, BadgeTone, btn_danger, btn_outline, card_header, section_heading, setting_row,
     shadcn_badge, sidebar_nav_item, ui_card,
@@ -22,6 +23,7 @@ pub enum SettingsSection {
     Appearance,
     Typography,
     EditorGrid,
+    Keybindings,
     McpServer,
     Security,
 }
@@ -45,6 +47,7 @@ pub struct SettingsView {
     pub mono_font_filter: String,
     pub show_ui_font_picker: bool,
     pub show_mono_font_picker: bool,
+    pub recording_action: Option<KeyAction>,
     _subs: Vec<Subscription>,
 }
 
@@ -89,8 +92,35 @@ impl SettingsView {
             mono_font_filter: String::new(),
             show_ui_font_picker: false,
             show_mono_font_picker: false,
+            recording_action: None,
             _subs: vec![s1, s2],
         }
+    }
+
+    pub fn capture_recorded_keystroke(
+        &mut self,
+        keystroke: &gpui_kit::Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(action) = self.recording_action else {
+            return false;
+        };
+        if keystroke.key.eq_ignore_ascii_case("escape")
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.platform
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.shift
+        {
+            self.recording_action = None;
+            cx.notify();
+            return true;
+        }
+        if let Some(spec) = keybindings::keystroke_to_spec(keystroke) {
+            action.set(&mut self.settings.keybindings, spec);
+            self.recording_action = None;
+            self.commit(cx);
+        }
+        true
     }
 
     pub fn refresh_vault_header(
@@ -172,6 +202,20 @@ impl Render for SettingsView {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.active_section = SettingsSection::EditorGrid;
+                    cx.notify();
+                })),
+            )
+            .child(
+                sidebar_nav_item(
+                    "set-nav-keybindings",
+                    AssetIcon::Settings2,
+                    "Keybindings",
+                    self.active_section == SettingsSection::Keybindings,
+                    None,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_section = SettingsSection::Keybindings;
                     cx.notify();
                 })),
             )
@@ -507,8 +551,107 @@ impl Render for SettingsView {
                 )
                 .into_any_element(),
 
+            SettingsSection::Keybindings => {
+                let defaults = KeybindingsConfig::default();
+                v_flex()
+                    .max_w(px(760.))
+                    .gap_6()
+                    .child(section_heading(
+                        "Keyboard Shortcuts",
+                        "Customize keybindings for global navigation, query execution, and staged grid commits.",
+                        cx,
+                    ))
+                    .child(
+                        ui_card(cx)
+                            .child(card_header(
+                                "Remappable Keybindings",
+                                Some("Click Record and press any key combination (Esc cancels recording).".into()),
+                                Some(
+                                    btn_outline("reset-all-kb-btn", "Reset All Defaults")
+                                        .xs()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.keybindings = KeybindingsConfig::default();
+                                            this.recording_action = None;
+                                            this.commit(cx);
+                                        }))
+                                        .into_any_element(),
+                                ),
+                                cx,
+                            ))
+                            .child(
+                                v_flex()
+                                    .p_6()
+                                    .gap_3()
+                                    .children(KeyAction::ALL.into_iter().enumerate().map(|(i, act)| {
+                                        let is_rec = self.recording_action == Some(act);
+                                        let current = act.get(&self.settings.keybindings).to_string();
+                                        let default_val = act.get(&defaults).to_string();
+                                        let disp = keybindings::format_shortcut_display(&current);
+                                        let is_custom = current != default_val;
+
+                                        v_flex()
+                                            .gap_3()
+                                            .when(i > 0, |this| {
+                                                this.child(div().h(px(1.)).bg(theme.border))
+                                            })
+                                            .child(setting_row(
+                                                act.label(),
+                                                act.description(),
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(shadcn_badge(
+                                                        if is_rec {
+                                                            "Press keys...".to_string()
+                                                        } else {
+                                                            disp
+                                                        },
+                                                        if is_rec {
+                                                            BadgeTone::Warning
+                                                        } else if is_custom {
+                                                            BadgeTone::Custom(theme.primary)
+                                                        } else {
+                                                            BadgeTone::Neutral
+                                                        },
+                                                        cx,
+                                                    ))
+                                                    .child(
+                                                        AppButton::new(("rec-kb", i))
+                                                            .xs()
+                                                            .outline()
+                                                            .when(is_rec, |b| b.primary())
+                                                            .label(if is_rec { "Cancel" } else { "Record" })
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.recording_action = if is_rec {
+                                                                    None
+                                                                } else {
+                                                                    Some(act)
+                                                                };
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .when(is_custom, |b| {
+                                                        b.child(
+                                                            btn_outline(("rst-kb", i), "Reset")
+                                                                .xs()
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    act.set(&mut this.settings.keybindings, default_val.clone());
+                                                                    this.recording_action = None;
+                                                                    this.commit(cx);
+                                                                })),
+                                                        )
+                                                    }),
+                                                cx,
+                                            ))
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+
             SettingsSection::McpServer => div()
                 .w_full()
+                .min_w_0()
                 .child(self.mcp_view.clone())
                 .into_any_element(),
 
@@ -601,6 +744,7 @@ impl Render for SettingsView {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .overflow_y_scrollbar()
                     .p_8()

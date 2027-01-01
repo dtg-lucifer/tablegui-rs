@@ -1,4 +1,9 @@
+pub mod cassandra;
+pub mod cloud_http;
+pub mod dynamodb;
 pub mod mongo;
+pub mod mssql;
+pub mod mysql;
 pub mod postgres;
 pub mod redis_db;
 pub mod sqlite;
@@ -66,10 +71,19 @@ fn strip_sql_comments(sql: &str) -> String {
 pub async fn test_connection(config: ConnectionConfig) -> Result<String> {
     run_on_tokio(async move {
         match config.driver {
-            DbDriver::Postgres => postgres::test_connection(&config).await,
+            DbDriver::Postgres | DbDriver::CockroachDb => postgres::test_connection(&config).await,
             DbDriver::Sqlite => sqlite::test_connection(&config).await,
             DbDriver::MongoDb => mongo::test_connection(&config).await,
             DbDriver::Redis => redis_db::test_connection(&config).await,
+            DbDriver::MySql | DbDriver::MariaDb => mysql::test_connection(&config).await,
+            DbDriver::SqlServer => mssql::test_connection(&config).await,
+            DbDriver::Cassandra => cassandra::test_connection(&config).await,
+            DbDriver::DynamoDb => dynamodb::test_connection(&config).await,
+            DbDriver::ClickHouse
+            | DbDriver::DuckDb
+            | DbDriver::Oracle
+            | DbDriver::BigQuery
+            | DbDriver::Snowflake => cloud_http::test_connection(&config).await,
         }
     })
     .await
@@ -78,10 +92,19 @@ pub async fn test_connection(config: ConnectionConfig) -> Result<String> {
 pub async fn list_objects(config: ConnectionConfig) -> Result<Vec<DbObject>> {
     run_on_tokio(async move {
         match config.driver {
-            DbDriver::Postgres => postgres::list_objects(&config).await,
+            DbDriver::Postgres | DbDriver::CockroachDb => postgres::list_objects(&config).await,
             DbDriver::Sqlite => sqlite::list_objects(&config).await,
             DbDriver::MongoDb => mongo::list_objects(&config).await,
             DbDriver::Redis => redis_db::list_objects(&config).await,
+            DbDriver::MySql | DbDriver::MariaDb => mysql::list_objects(&config).await,
+            DbDriver::SqlServer => mssql::list_objects(&config).await,
+            DbDriver::Cassandra => cassandra::list_objects(&config).await,
+            DbDriver::DynamoDb => dynamodb::list_objects(&config).await,
+            DbDriver::ClickHouse
+            | DbDriver::DuckDb
+            | DbDriver::Oracle
+            | DbDriver::BigQuery
+            | DbDriver::Snowflake => cloud_http::list_objects(&config).await,
         }
     })
     .await
@@ -90,10 +113,19 @@ pub async fn list_objects(config: ConnectionConfig) -> Result<Vec<DbObject>> {
 pub async fn describe_object(config: ConnectionConfig, object: DbObject) -> Result<TableStructure> {
     run_on_tokio(async move {
         match config.driver {
-            DbDriver::Postgres => postgres::describe_object(&config, &object).await,
+            DbDriver::Postgres | DbDriver::CockroachDb => postgres::describe_object(&config, &object).await,
             DbDriver::Sqlite => sqlite::describe_object(&config, &object).await,
             DbDriver::MongoDb => mongo::describe_object(&config, &object).await,
             DbDriver::Redis => redis_db::describe_object(&config, &object).await,
+            DbDriver::MySql | DbDriver::MariaDb => mysql::describe_object(&config, &object).await,
+            DbDriver::SqlServer => mssql::describe_object(&config, &object).await,
+            DbDriver::Cassandra => cassandra::describe_object(&config, &object).await,
+            DbDriver::DynamoDb => dynamodb::describe_object(&config, &object).await,
+            DbDriver::ClickHouse
+            | DbDriver::DuckDb
+            | DbDriver::Oracle
+            | DbDriver::BigQuery
+            | DbDriver::Snowflake => cloud_http::describe_object(&config, &object).await,
         }
     })
     .await
@@ -138,7 +170,7 @@ pub async fn fetch_rows(
 ) -> Result<QueryResult> {
     run_on_tokio(async move {
         match config.driver {
-            DbDriver::Postgres => {
+            DbDriver::Postgres | DbDriver::CockroachDb => {
                 postgres::fetch_rows(&config, &object, where_clause.as_deref(), order_by.as_deref(), limit, offset).await
             }
             DbDriver::Sqlite => {
@@ -148,6 +180,25 @@ pub async fn fetch_rows(
                 mongo::fetch_rows(&config, &object, where_clause.as_deref(), limit, offset).await
             }
             DbDriver::Redis => redis_db::fetch_rows(&config, &object).await,
+            DbDriver::MySql | DbDriver::MariaDb => {
+                mysql::fetch_rows(&config, &object, where_clause.as_deref(), order_by.as_deref(), limit, offset).await
+            }
+            DbDriver::SqlServer => {
+                mssql::fetch_rows(&config, &object, where_clause.as_deref(), order_by.as_deref(), limit, offset).await
+            }
+            DbDriver::Cassandra => {
+                cassandra::fetch_rows(&config, &object, where_clause.as_deref(), limit).await
+            }
+            DbDriver::DynamoDb => {
+                dynamodb::fetch_rows(&config, &object, where_clause.as_deref(), limit).await
+            }
+            DbDriver::ClickHouse
+            | DbDriver::DuckDb
+            | DbDriver::Oracle
+            | DbDriver::BigQuery
+            | DbDriver::Snowflake => {
+                cloud_http::fetch_rows(&config, &object, where_clause.as_deref(), order_by.as_deref(), limit, offset).await
+            }
         }
     })
     .await
@@ -161,11 +212,47 @@ pub async fn execute_query(
 ) -> Result<QueryResult> {
     let read_only = config.read_only || read_only_override;
     run_on_tokio(async move {
+        let variant = config.effective_driver_variant();
+        if matches!(
+            variant,
+            "psql"
+                | "sqlite3"
+                | "mysql"
+                | "mariadb"
+                | "cockroach"
+                | "clickhouse-client"
+                | "sqlcmd"
+                | "sqlplus"
+                | "cqlsh"
+                | "bq-cli"
+                | "snowsql"
+                | "mongosh"
+                | "redis-cli"
+        ) {
+            return cloud_http::execute_query(&config, &query, read_only).await;
+        }
         match config.driver {
-            DbDriver::Postgres => postgres::execute_query(&config, &query, read_only, max_rows).await,
+            DbDriver::Postgres | DbDriver::CockroachDb => {
+                postgres::execute_query(&config, &query, read_only, max_rows).await
+            }
             DbDriver::Sqlite => sqlite::execute_query(&config, &query, read_only, max_rows).await,
             DbDriver::MongoDb => mongo::execute_query(&config, &query, read_only, max_rows).await,
             DbDriver::Redis => redis_db::execute_query(&config, &query, read_only).await,
+            DbDriver::MySql | DbDriver::MariaDb => {
+                mysql::execute_query(&config, &query, read_only, max_rows).await
+            }
+            DbDriver::SqlServer => mssql::execute_query(&config, &query, read_only, max_rows).await,
+            DbDriver::Cassandra => {
+                cassandra::execute_query(&config, &query, read_only, max_rows).await
+            }
+            DbDriver::DynamoDb => {
+                dynamodb::execute_query(&config, &query, read_only, max_rows).await
+            }
+            DbDriver::ClickHouse
+            | DbDriver::DuckDb
+            | DbDriver::Oracle
+            | DbDriver::BigQuery
+            | DbDriver::Snowflake => cloud_http::execute_query(&config, &query, read_only).await,
         }
     })
     .await
@@ -184,7 +271,7 @@ pub async fn update_cell(
     }
     run_on_tokio(async move {
         match config.driver {
-            DbDriver::Postgres => {
+            DbDriver::Postgres | DbDriver::CockroachDb => {
                 postgres::update_cell(&config, &object, &pk_col, &pk_val, &target_col, new_val.as_deref()).await
             }
             DbDriver::Sqlite => {
@@ -193,7 +280,34 @@ pub async fn update_cell(
             DbDriver::MongoDb => {
                 mongo::update_cell(&config, &object, &pk_col, &pk_val, &target_col, new_val.as_deref()).await
             }
+            DbDriver::MySql | DbDriver::MariaDb => {
+                mysql::update_cell(&config, &object, &pk_col, &pk_val, &target_col, new_val.as_deref()).await
+            }
+            DbDriver::SqlServer => {
+                mssql::update_cell(&config, &object, &pk_col, &pk_val, &target_col, new_val.as_deref()).await
+            }
+            DbDriver::Cassandra => {
+                cassandra::update_cell(&config, &object, &pk_col, &pk_val, &target_col, new_val.as_deref()).await
+            }
+            DbDriver::DynamoDb => {
+                dynamodb::update_cell(&config, &object, &pk_col, &pk_val, &target_col, new_val.as_deref()).await
+            }
             DbDriver::Redis => anyhow::bail!("Inline cell editing is not supported for Redis here; use the command editor"),
+            _ => {
+                let val_lit = new_val
+                    .as_deref()
+                    .map(|s| format!("'{}'", s.replace('\'', "''")))
+                    .unwrap_or_else(|| "NULL".to_string());
+                let sql = format!(
+                    "UPDATE \"{}\" SET \"{}\" = {} WHERE \"{}\" = {}",
+                    object.name.replace('"', "\"\""),
+                    target_col.replace('"', "\"\""),
+                    val_lit,
+                    pk_col.replace('"', "\"\""),
+                    pk_val.as_sql_literal()
+                );
+                cloud_http::execute_query(&config, &sql, false).await.map(|_| ())
+            }
         }
     })
     .await
@@ -210,10 +324,23 @@ pub async fn delete_row(
     }
     run_on_tokio(async move {
         match config.driver {
-            DbDriver::Postgres => postgres::delete_row(&config, &object, &pk_col, &pk_val).await,
+            DbDriver::Postgres | DbDriver::CockroachDb => postgres::delete_row(&config, &object, &pk_col, &pk_val).await,
             DbDriver::Sqlite => sqlite::delete_row(&config, &object, &pk_col, &pk_val).await,
             DbDriver::MongoDb => mongo::delete_row(&config, &object, &pk_col, &pk_val).await,
+            DbDriver::MySql | DbDriver::MariaDb => mysql::delete_row(&config, &object, &pk_col, &pk_val).await,
+            DbDriver::SqlServer => mssql::delete_row(&config, &object, &pk_col, &pk_val).await,
+            DbDriver::Cassandra => cassandra::delete_row(&config, &object, &pk_col, &pk_val).await,
+            DbDriver::DynamoDb => dynamodb::delete_row(&config, &object, &pk_col, &pk_val).await,
             DbDriver::Redis => redis_db::delete_key(&config, &object.name).await,
+            _ => {
+                let sql = format!(
+                    "DELETE FROM \"{}\" WHERE \"{}\" = {}",
+                    object.name.replace('"', "\"\""),
+                    pk_col.replace('"', "\"\""),
+                    pk_val.as_sql_literal()
+                );
+                cloud_http::execute_query(&config, &sql, false).await.map(|_| ())
+            }
         }
     })
     .await
@@ -245,7 +372,7 @@ pub async fn truncate_object(config: ConnectionConfig, object: DbObject) -> Resu
     }
     let quoted = format!("\"{}\"", object.name.replace('"', "\"\""));
     let query = match config.driver {
-        DbDriver::Postgres => {
+        DbDriver::Postgres | DbDriver::CockroachDb | DbDriver::ClickHouse => {
             let full = match &object.schema {
                 Some(s) if !s.is_empty() => {
                     format!("\"{}\".{quoted}", s.replace('"', "\"\""))
@@ -254,9 +381,16 @@ pub async fn truncate_object(config: ConnectionConfig, object: DbObject) -> Resu
             };
             format!("TRUNCATE TABLE {full};")
         }
-        DbDriver::Sqlite => format!("DELETE FROM {quoted};"),
+        DbDriver::MySql | DbDriver::MariaDb => {
+            let full = match &object.schema {
+                Some(s) if !s.is_empty() => format!("`{}`.`{}`", s.replace('`', "``"), object.name.replace('`', "``")),
+                _ => format!("`{}`", object.name.replace('`', "``")),
+            };
+            format!("TRUNCATE TABLE {full};")
+        }
         DbDriver::MongoDb => format!("db.{}.deleteMany({{}})", object.name),
         DbDriver::Redis => format!("DEL \"{}\"", object.name.replace('"', "\\\"")),
+        _ => format!("DELETE FROM {quoted};"),
     };
     execute_query(config, query, false, None).await.map(|_| ())
 }
@@ -266,72 +400,122 @@ pub async fn drop_object(config: ConnectionConfig, object: DbObject) -> Result<(
         anyhow::bail!("Connection is marked read-only");
     }
     let quoted = format!("\"{}\"", object.name.replace('"', "\"\""));
+    let kind = if object.kind.eq_ignore_ascii_case("view") {
+        "VIEW"
+    } else {
+        "TABLE"
+    };
     let query = match config.driver {
-        DbDriver::Postgres => {
+        DbDriver::Postgres | DbDriver::CockroachDb | DbDriver::ClickHouse => {
             let full = match &object.schema {
                 Some(s) if !s.is_empty() => {
                     format!("\"{}\".{quoted}", s.replace('"', "\"\""))
                 }
                 _ => quoted,
             };
-            let kind = if object.kind.eq_ignore_ascii_case("view") {
-                "VIEW"
-            } else {
-                "TABLE"
+            format!("DROP {kind} {full};")
+        }
+        DbDriver::MySql | DbDriver::MariaDb => {
+            let full = match &object.schema {
+                Some(s) if !s.is_empty() => format!("`{}`.`{}`", s.replace('`', "``"), object.name.replace('`', "``")),
+                _ => format!("`{}`", object.name.replace('`', "``")),
             };
             format!("DROP {kind} {full};")
         }
-        DbDriver::Sqlite => {
-            let kind = if object.kind.eq_ignore_ascii_case("view") {
-                "VIEW"
-            } else {
-                "TABLE"
-            };
-            format!("DROP {kind} {quoted};")
-        }
         DbDriver::MongoDb => serde_json::json!({ "drop": object.name }).to_string(),
         DbDriver::Redis => format!("DEL \"{}\"", object.name.replace('"', "\\\"")),
+        _ => format!("DROP {kind} {quoted};"),
     };
     execute_query(config, query, false, None).await.map(|_| ())
 }
 
-pub fn format_connection_url(c: &ConnectionConfig) -> String {
+pub fn format_cli_command(c: &ConnectionConfig) -> String {
+    let port = if c.port == 0 {
+        c.driver.default_port()
+    } else {
+        c.port
+    };
     match c.driver {
-        DbDriver::Sqlite => format!("sqlite://{}", c.database),
-        DbDriver::Postgres => {
-            let auth = if !c.username.is_empty() && !c.password.is_empty() {
-                format!("{}:{}@", c.username, c.password)
-            } else if !c.username.is_empty() {
-                format!("{}@", c.username)
-            } else {
-                String::new()
-            };
-            let port = if c.port == 0 { 5432 } else { c.port };
-            format!("postgres://{auth}{}:{port}/{}", c.host, c.database)
+        DbDriver::Postgres | DbDriver::CockroachDb => {
+            format!("psql \"{}\"", format_connection_url(c))
         }
-        DbDriver::MongoDb => {
-            if c.host.starts_with("mongodb") {
-                c.host.clone()
+        DbDriver::Sqlite => format!("sqlite3 \"{}\"", c.database),
+        DbDriver::DuckDb => format!("duckdb \"{}\"", c.database),
+        DbDriver::MySql | DbDriver::MariaDb => {
+            let bin = if c.driver == DbDriver::MariaDb {
+                "mariadb"
             } else {
-                let auth = if !c.username.is_empty() && !c.password.is_empty() {
-                    format!("{}:{}@", c.username, c.password)
-                } else {
-                    String::new()
-                };
-                let port = if c.port == 0 { 27017 } else { c.port };
-                format!("mongodb://{auth}{}:{port}/{}", c.host, c.database)
-            }
-        }
-        DbDriver::Redis => {
-            let auth = if !c.password.is_empty() {
-                format!(":{}@", c.password)
-            } else {
-                String::new()
+                "mysql"
             };
-            let port = if c.port == 0 { 6379 } else { c.port };
-            format!("redis://{auth}{}:{port}/{}", c.host, c.database)
+            format!(
+                "{bin} -h {} -P {} -u {} -p {}",
+                c.host, port, c.username, c.database
+            )
+        }
+        DbDriver::MongoDb => format!("mongosh \"{}\"", format_connection_url(c)),
+        DbDriver::Redis => format!("redis-cli -h {} -p {} -n {}", c.host, port, c.database),
+        DbDriver::ClickHouse => {
+            format!("clickhouse-client --host {} --port {} --database {}", c.host, port, c.database)
+        }
+        DbDriver::SqlServer => {
+            format!("sqlcmd -S {},{} -U {} -d {}", c.host, port, c.username, c.database)
+        }
+        DbDriver::Cassandra => {
+            format!("cqlsh {} {} -k {}", c.host, port, c.database)
+        }
+        DbDriver::Oracle => {
+            format!("sqlplus {}/<password>@{}:{}/{}", c.username, c.host, port, c.database)
+        }
+        DbDriver::DynamoDb => {
+            format!("aws dynamodb list-tables --region {}", c.database)
+        }
+        DbDriver::BigQuery => {
+            format!("bq query --project_id={} --use_legacy_sql=false \"SELECT 1\"", c.database)
+        }
+        DbDriver::Snowflake => {
+            format!("snowsql -a {} -u {} -d {}", c.host, c.username, c.database)
         }
     }
+}
+
+pub fn format_connection_url(c: &ConnectionConfig) -> String {
+    let scheme = match c.driver {
+        DbDriver::Sqlite => return format!("sqlite://{}", c.database),
+        DbDriver::DuckDb => return format!("duckdb://{}", c.database),
+        DbDriver::Postgres => "postgres",
+        DbDriver::CockroachDb => "cockroachdb",
+        DbDriver::MySql => "mysql",
+        DbDriver::MariaDb => "mariadb",
+        DbDriver::ClickHouse => "clickhouse",
+        DbDriver::SqlServer => "mssql",
+        DbDriver::Oracle => "oracle",
+        DbDriver::Cassandra => "cassandra",
+        DbDriver::DynamoDb => "dynamodb",
+        DbDriver::BigQuery => "bigquery",
+        DbDriver::Snowflake => "snowflake",
+        DbDriver::MongoDb => {
+            if c.host.starts_with("mongodb") {
+                return c.host.clone();
+            }
+            "mongodb"
+        }
+        DbDriver::Redis => "redis",
+    };
+    let auth = if !c.username.is_empty() && !c.password.is_empty() {
+        format!("{}:{}@", c.username, c.password)
+    } else if !c.username.is_empty() {
+        format!("{}@", c.username)
+    } else if !c.password.is_empty() {
+        format!(":{}@", c.password)
+    } else {
+        String::new()
+    };
+    let port = if c.port == 0 {
+        c.driver.default_port()
+    } else {
+        c.port
+    };
+    format!("{scheme}://{auth}{}:{port}/{}", c.host, c.database)
 }
 
 pub fn parse_connection_url(raw: &str) -> Result<ConnectionConfig> {
@@ -344,14 +528,27 @@ pub fn parse_connection_url(raw: &str) -> Result<ConnectionConfig> {
     let scheme = parsed.scheme().to_ascii_lowercase();
     let driver = match scheme.as_str() {
         "postgres" | "postgresql" => DbDriver::Postgres,
+        "cockroachdb" | "cockroach" => DbDriver::CockroachDb,
         "sqlite" | "file" => DbDriver::Sqlite,
+        "duckdb" => DbDriver::DuckDb,
         "mongodb" | "mongodb+srv" => DbDriver::MongoDb,
         "redis" | "rediss" => DbDriver::Redis,
-        other => anyhow::bail!("Unsupported URL scheme '{other}'. Use postgres://, sqlite://, mongodb://, or redis://"),
+        "mysql" => DbDriver::MySql,
+        "mariadb" => DbDriver::MariaDb,
+        "clickhouse" => DbDriver::ClickHouse,
+        "mssql" | "sqlserver" => DbDriver::SqlServer,
+        "oracle" => DbDriver::Oracle,
+        "cassandra" | "cql" => DbDriver::Cassandra,
+        "dynamodb" => DbDriver::DynamoDb,
+        "bigquery" => DbDriver::BigQuery,
+        "snowflake" => DbDriver::Snowflake,
+        other => anyhow::bail!(
+            "Unsupported URL scheme '{other}'. Supported: postgres://, sqlite://, mysql://, mariadb://, cockroachdb://, clickhouse://, duckdb://, mssql://, oracle://, cassandra://, dynamodb://, bigquery://, snowflake://, mongodb://, redis://"
+        ),
     };
 
     let mut cfg = ConnectionConfig::new(driver);
-    if driver == DbDriver::Sqlite {
+    if driver.is_file_based() {
         let path = parsed.path().to_string();
         cfg.database = if path.is_empty() {
             ":memory:".to_string()
@@ -361,7 +558,7 @@ pub fn parse_connection_url(raw: &str) -> Result<ConnectionConfig> {
         cfg.name = std::path::Path::new(&cfg.database)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("SQLite DB")
+            .unwrap_or(driver.display_name())
             .to_string();
         return Ok(cfg);
     }
@@ -394,4 +591,22 @@ pub fn parse_connection_url(raw: &str) -> Result<ConnectionConfig> {
         driver.display_name()
     );
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_15_engines_have_drivers_and_url_roundtrip() {
+        assert_eq!(DbDriver::ALL.len(), 15);
+        for drv in DbDriver::ALL {
+            assert!(!drv.available_drivers().is_empty());
+            let cfg = ConnectionConfig::new(drv);
+            assert_eq!(cfg.effective_driver_variant(), drv.default_driver_id());
+            let url = format_connection_url(&cfg);
+            let parsed = parse_connection_url(&url).unwrap();
+            assert_eq!(parsed.driver, drv);
+        }
+    }
 }

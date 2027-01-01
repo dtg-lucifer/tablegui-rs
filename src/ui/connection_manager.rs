@@ -9,6 +9,7 @@ use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::{Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, WindowExt as _, h_flex, v_flex,
@@ -63,6 +64,63 @@ impl Render for DragConnectionsGhost {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineSelectItem {
+    pub driver: DbDriver,
+    pub label: SharedString,
+}
+
+impl SelectItem for EngineSelectItem {
+    type Value = DbDriver;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.driver
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DriverVariantItem {
+    pub id: String,
+    pub label: SharedString,
+}
+
+impl SelectItem for DriverVariantItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.id
+    }
+}
+
+fn engine_select_items() -> Vec<EngineSelectItem> {
+    DbDriver::ALL
+        .iter()
+        .map(|d| EngineSelectItem {
+            driver: *d,
+            label: SharedString::from(format!("{} · {}", d.short_badge(), d.display_name())),
+        })
+        .collect()
+}
+
+fn driver_variant_items(driver: DbDriver) -> Vec<DriverVariantItem> {
+    driver
+        .available_drivers()
+        .iter()
+        .map(|(id, lbl)| DriverVariantItem {
+            id: (*id).to_string(),
+            label: SharedString::from(*lbl),
+        })
+        .collect()
+}
+
 pub enum ConnectionManagerEvent {
     SaveVault(VaultData),
     ConnectTo(ConnectionConfig),
@@ -81,6 +139,8 @@ pub struct ConnectionManagerView {
 
     // Form inputs for selected / draft connection
     pub draft: ConnectionConfig,
+    pub engine_select: Entity<SelectState<Vec<EngineSelectItem>>>,
+    pub driver_variant_select: Entity<SelectState<Vec<DriverVariantItem>>>,
     pub name_input: Entity<InputState>,
     pub group_input: Entity<InputState>,
     pub tags_input: Entity<InputState>,
@@ -132,12 +192,50 @@ impl ConnectionManagerView {
             InputState::new(window, cx).placeholder("Optional startup SQL / bootstrap command")
         });
 
+        let engine_items = engine_select_items();
+        let init_engine_ix = DbDriver::ALL
+            .iter()
+            .position(|d| *d == draft.driver)
+            .map(gpui_kit::component::IndexPath::new);
+        let engine_select = cx.new(|cx| {
+            SelectState::new(engine_items, init_engine_ix, window, cx).searchable(true)
+        });
+
+        let variant_items = driver_variant_items(draft.driver);
+        let eff_variant = draft.effective_driver_variant().to_string();
+        let init_var_ix = variant_items
+            .iter()
+            .position(|v| v.id == eff_variant)
+            .or(Some(0))
+            .map(gpui_kit::component::IndexPath::new);
+        let driver_variant_select =
+            cx.new(|cx| SelectState::new(variant_items, init_var_ix, window, cx));
+
         let sub = cx.subscribe_in(&search_input, window, |this, state, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search_query = state.read(cx).value().to_string();
                 cx.notify();
             }
         });
+        let engine_sub = cx.subscribe_in(
+            &engine_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<EngineSelectItem>>, window, cx| {
+                if let SelectEvent::Confirm(Some(drv)) = ev {
+                    this.switch_driver(*drv, window, cx);
+                }
+            },
+        );
+        let variant_sub = cx.subscribe_in(
+            &driver_variant_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<DriverVariantItem>>, _, cx| {
+                if let SelectEvent::Confirm(Some(var_id)) = ev {
+                    this.draft.driver_variant = var_id.clone();
+                    cx.notify();
+                }
+            },
+        );
 
         let mut view = Self {
             vault,
@@ -148,6 +246,8 @@ impl ConnectionManagerView {
             search_input,
             search_query: String::new(),
             draft: draft.clone(),
+            engine_select,
+            driver_variant_select,
             name_input,
             group_input,
             tags_input,
@@ -160,7 +260,7 @@ impl ConnectionManagerView {
             bootstrap_input,
             test_status: None,
             testing: false,
-            _subs: vec![sub],
+            _subs: vec![sub, engine_sub, variant_sub],
         };
         view.load_draft_into_inputs(&draft, window, cx);
         view
@@ -271,6 +371,15 @@ impl ConnectionManagerView {
         cx: &mut Context<Self>,
     ) {
         self.draft = conn.clone();
+        self.engine_select.update(cx, |sel, cx| {
+            sel.set_selected_value(&conn.driver, window, cx);
+        });
+        let variant_items = driver_variant_items(conn.driver);
+        let eff_variant = conn.effective_driver_variant().to_string();
+        self.driver_variant_select.update(cx, |sel, cx| {
+            sel.set_items(variant_items, window, cx);
+            sel.set_selected_value(&eff_variant, window, cx);
+        });
         self.name_input
             .update(cx, |s, cx| s.set_value(&conn.name, window, cx));
         self.group_input
@@ -456,14 +565,15 @@ impl ConnectionManagerView {
     }
 
     fn switch_driver(&mut self, driver: DbDriver, window: &mut Window, cx: &mut Context<Self>) {
-        // Detach from any existing saved connection when switching engines so we never
-        // overwrite an existing saved connection (e.g. Postgres) with a different engine.
+        // When switching engines on an existing saved connection, detach into a fresh draft
+        // so we never silently overwrite the previous engine's saved config.
         if self.selected_id.is_some() && self.draft.driver != driver {
             self.begin_new_draft(ConnectionConfig::new(driver), window, cx);
             return;
         }
         let mut conn = self.sync_inputs_to_draft(cx);
         conn.driver = driver;
+        conn.driver_variant = driver.default_driver_id().to_string();
         conn.port = driver.default_port();
         if conn.database.is_empty()
             || DbDriver::ALL
@@ -472,12 +582,16 @@ impl ConnectionManagerView {
         {
             conn.database = driver.default_database().to_string();
         }
-        if driver == DbDriver::Sqlite {
+        if driver.is_file_based() {
             conn.host.clear();
             conn.username.clear();
             conn.password.clear();
         } else if conn.host.is_empty() {
-            conn.host = "127.0.0.1".to_string();
+            conn.host = match driver {
+                DbDriver::BigQuery => "bigquery.googleapis.com".to_string(),
+                DbDriver::Snowflake => "myorg-myaccount.snowflakecomputing.com".to_string(),
+                _ => "127.0.0.1".to_string(),
+            };
         }
         self.load_draft_into_inputs(&conn, window, cx);
     }
@@ -856,41 +970,68 @@ impl ConnectionManagerView {
         });
     }
     fn build_plus_menu(menu: PopupMenu, ent_plus: Entity<Self>) -> PopupMenu {
+        let e_any = ent_plus.clone();
         let e_pg = ent_plus.clone();
         let e_sq = ent_plus.clone();
+        let e_my = ent_plus.clone();
         let e_mg = ent_plus.clone();
         let e_rd = ent_plus.clone();
         let e_url = ent_plus.clone();
         let e_fld = ent_plus.clone();
-        let e_tag = ent_plus;
+        let e_tag = ent_plus.clone();
         menu.item(
-            PopupMenuItem::new("New Connection (PostgreSQL)")
+            PopupMenuItem::new("New Connection (Choose Engine & Driver)...")
                 .icon(IconName::Plus)
                 .on_click(move |_, window, cx| {
-                    e_pg.update(cx, |this, cx| {
+                    e_any.update(cx, |this, cx| {
                         this.create_new_connection(DbDriver::Postgres, None, window, cx);
                     });
                 }),
         )
+        .separator()
         .item(
-            PopupMenuItem::new("New Connection (SQLite)").on_click(move |_, window, cx| {
+            PopupMenuItem::new("New PostgreSQL").on_click(move |_, window, cx| {
+                e_pg.update(cx, |this, cx| {
+                    this.create_new_connection(DbDriver::Postgres, None, window, cx);
+                });
+            }),
+        )
+        .item(
+            PopupMenuItem::new("New SQLite").on_click(move |_, window, cx| {
                 e_sq.update(cx, |this, cx| {
                     this.create_new_connection(DbDriver::Sqlite, None, window, cx);
                 });
             }),
         )
         .item(
-            PopupMenuItem::new("New Connection (MongoDB)").on_click(move |_, window, cx| {
+            PopupMenuItem::new("New MySQL").on_click(move |_, window, cx| {
+                e_my.update(cx, |this, cx| {
+                    this.create_new_connection(DbDriver::MySql, None, window, cx);
+                });
+            }),
+        )
+        .item(
+            PopupMenuItem::new("New MongoDB").on_click(move |_, window, cx| {
                 e_mg.update(cx, |this, cx| {
                     this.create_new_connection(DbDriver::MongoDb, None, window, cx);
                 });
             }),
         )
         .item(
-            PopupMenuItem::new("New Connection (Redis)").on_click(move |_, window, cx| {
+            PopupMenuItem::new("New Redis").on_click(move |_, window, cx| {
                 e_rd.update(cx, |this, cx| {
                     this.create_new_connection(DbDriver::Redis, None, window, cx);
                 });
+            }),
+        )
+        .item(
+            PopupMenuItem::new("New DynamoDB").on_click({
+                let e_dy = ent_plus.clone();
+                move |_, window, cx| {
+                    e_dy.update(cx, |this, cx| {
+                        this.create_new_connection(DbDriver::DynamoDb, None, window, cx);
+                    });
+                }
             }),
         )
         .separator()
@@ -1085,6 +1226,25 @@ impl ConnectionManagerView {
                                     Some((true, "Copied connection URL to clipboard.".into()));
                                 cx.notify();
                             });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Copy CLI Command")
+                        .icon(IconName::SquareTerminal)
+                        .on_click({
+                            let c_cli = conn_for_menu.clone();
+                            let e_cli = ent_row.clone();
+                            move |_, _, cx| {
+                                let cmd = db::format_cli_command(&c_cli);
+                                cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                                e_cli.update(cx, |this, cx| {
+                                    this.test_status = Some((
+                                        true,
+                                        "Copied CLI command to clipboard.".into(),
+                                    ));
+                                    cx.notify();
+                                });
+                            }
                         }),
                 )
                 .separator()
@@ -1418,7 +1578,7 @@ impl Render for ConnectionManagerView {
         }
 
         let active_tab_color = parse_hex_hsla(&self.draft.color);
-        let is_sqlite = self.draft.driver == DbDriver::Sqlite;
+        let is_file_db = self.draft.driver.is_file_based();
 
         let form_pane = v_flex()
             .flex_1()
@@ -1552,36 +1712,33 @@ impl Render for ConnectionManagerView {
                                         }),
                                     )),
                             )
-                            // Driver segmented selector
-                            .child(form_field(
-                                "Database Engine",
+                            // Database Engine & Driver Dropdowns
+                            .child(
                                 h_flex()
-                                    .gap_2p5()
-                                    .children(DbDriver::ALL.iter().enumerate().map(|(i, driver)| {
-                                        let active = self.draft.driver == *driver;
-                                        let d = *driver;
-                                        AppButton::new(("drv-btn", i))
-                                            .outline()
-                                            .when(active, |b| b.primary())
-                                            .label(SharedString::from(format!(
-                                                "{} · {}",
-                                                d.short_badge(),
-                                                d.display_name()
-                                            )))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.switch_driver(d, window, cx);
-                                            }))
-                                    })),
-                                None,
-                                cx,
-                            ))
+                                    .gap_3()
+                                    .child(div().flex_1().child(form_field(
+                                        "Database Engine",
+                                        Select::new(&self.engine_select)
+                                            .placeholder("Select database engine..."),
+                                        None,
+                                        cx,
+                                    )))
+                                    .child(div().flex_1().child(form_field(
+                                        "Driver",
+                                        Select::new(&self.driver_variant_select)
+                                            .placeholder("Select driver..."),
+                                        None,
+                                        cx,
+                                    ))),
+                            )
                             // Host & Port
-                            .when(!is_sqlite, |this| {
+                            .when(!is_file_db, |this| {
+                                let is_ddb = self.draft.driver == DbDriver::DynamoDb;
                                 this.child(
                                     h_flex()
                                         .gap_3()
                                         .child(div().flex_1().child(form_field(
-                                            "Host",
+                                            if is_ddb { "Endpoint / Host" } else { "Host" },
                                             Input::new(&self.host_input),
                                             None,
                                             cx,
@@ -1595,19 +1752,20 @@ impl Render for ConnectionManagerView {
                                 )
                             })
                             // Username & Password
-                            .when(!is_sqlite, |this| {
+                            .when(!is_file_db, |this| {
+                                let is_ddb = self.draft.driver == DbDriver::DynamoDb;
                                 this.child(
                                     h_flex()
                                         .gap_3()
                                         .items_end()
                                         .child(div().flex_1().child(form_field(
-                                            "Username",
+                                            if is_ddb { "AWS Access Key ID" } else { "Username" },
                                             Input::new(&self.username_input),
                                             None,
                                             cx,
                                         )))
                                         .child(div().flex_1().child(form_field(
-                                            "Password",
+                                            if is_ddb { "AWS Secret Access Key" } else { "Password" },
                                             Input::new(&self.password_input),
                                             None,
                                             cx,
@@ -1627,12 +1785,14 @@ impl Render for ConnectionManagerView {
                                         ),
                                 )
                             })
-                            // Database / SQLite path
+                            // Database / File path
                             .child(form_field(
-                                if is_sqlite {
-                                    "SQLite File Path"
+                                if is_file_db {
+                                    "Database File Path"
+                                } else if self.draft.driver == DbDriver::DynamoDb {
+                                    "AWS Region"
                                 } else {
-                                    "Database Name"
+                                    "Database / Keyspace / Project"
                                 },
                                 Input::new(&self.database_input),
                                 None,
@@ -1732,6 +1892,23 @@ impl Render for ConnectionManagerView {
                                                         this.test_status = Some((
                                                             true,
                                                             "Copied connection URL to clipboard."
+                                                                .into(),
+                                                        ));
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                btn_outline("copy-form-cli-btn", "CLI")
+                                                    .sm()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let cfg = this.sync_inputs_to_draft(cx);
+                                                        let cmd = db::format_cli_command(&cfg);
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(cmd),
+                                                        );
+                                                        this.test_status = Some((
+                                                            true,
+                                                            "Copied CLI command to clipboard."
                                                                 .into(),
                                                         ));
                                                         cx.notify();

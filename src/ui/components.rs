@@ -274,6 +274,7 @@ pub enum BadgeTone {
 pub fn ui_card(cx: &App) -> Div {
     let theme = cx.theme();
     v_flex()
+        .min_w_0()
         .rounded(px(6.))
         .bg(theme.sidebar)
         .border_1()
@@ -376,6 +377,8 @@ pub fn setting_row(
 ) -> impl IntoElement {
     let theme = cx.theme();
     h_flex()
+        .w_full()
+        .min_w_0()
         .py_3()
         .items_center()
         .justify_between()
@@ -383,6 +386,7 @@ pub fn setting_row(
         .child(
             v_flex()
                 .flex_1()
+                .min_w_0()
                 .gap_1()
                 .child(
                     div()
@@ -425,6 +429,8 @@ pub fn shadcn_badge(text: impl Into<SharedString>, tone: BadgeTone, cx: &App) ->
     };
 
     div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2()
         .py(px(2.))
         .rounded(px(4.))

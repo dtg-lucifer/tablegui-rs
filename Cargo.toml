@@ -30,21 +30,27 @@ lto = "fat"
 gpui-kit = { version = "1.2.0", features = ["syntect"] }
 
 # Async runtime & concurrency (trimmed to used features only)
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "process", "sync", "time", "macros"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 
-# Database drivers (PostgreSQL, SQLite, MongoDB, Redis)
+# Database drivers (PostgreSQL/CockroachDB, SQLite, MySQL/MariaDB, MSSQL, Cassandra, MongoDB, Redis, HTTP/REST engines)
 tokio-postgres = { version = "0.7.19", features = ["with-serde_json-1", "with-chrono-0_4", "with-uuid-1"] }
-rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json"] }
+rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json", "backup"] }
 mongodb = "3.11"
 redis = { version = "0.29", features = ["tokio-comp"] }
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "tds80", "rustls"] }
+scylla = { version = "1.10", default-features = false, features = ["rustls-023"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
-# Cryptography (SSH, GPG, Manual Ed25519 + X25519 + ChaCha20-Poly1305)
+# Cryptography (SSH, GPG, Manual Ed25519 + X25519 + ChaCha20-Poly1305 + AWS SigV4)
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 ssh-key = { version = "0.6", features = ["ed25519", "encryption", "rand_core"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
+hmac = "0.12"
 sha2 = "0.10"
 rand = "0.8"
 zeroize = "1"

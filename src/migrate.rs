@@ -266,23 +266,6 @@ where
             let count_in_chunk = chunk.rows.len();
 
             match target.driver {
-                DbDriver::Postgres | DbDriver::Sqlite => {
-                    let cols_quoted: Vec<String> =
-                        chunk.columns.iter().map(|c| quote_ident(c)).collect();
-                    let mut values_sql = Vec::with_capacity(count_in_chunk);
-                    for row in &chunk.rows {
-                        let vals: Vec<String> =
-                            row.iter().map(|cell| cell.as_sql_literal()).collect();
-                        values_sql.push(format!("({})", vals.join(", ")));
-                    }
-                    let insert_sql = format!(
-                        "INSERT INTO {} ({}) VALUES\n{};",
-                        quote_ident(&obj.name),
-                        cols_quoted.join(", "),
-                        values_sql.join(",\n")
-                    );
-                    db::execute_query(target.clone(), insert_sql, false, None).await?;
-                }
                 DbDriver::MongoDb => {
                     let docs: Vec<Document> = chunk
                         .rows
@@ -348,6 +331,28 @@ where
                         let cmd = format!("SET \"{key}\" \"{payload}\"");
                         db::execute_query(target.clone(), cmd, false, None).await?;
                     }
+                }
+                DbDriver::DynamoDb => {
+                    for row in &chunk.rows {
+                        db::dynamodb::put_item_row(&target, &obj.name, &chunk.columns, row).await?;
+                    }
+                }
+                _ => {
+                    let cols_quoted: Vec<String> =
+                        chunk.columns.iter().map(|c| quote_ident(c)).collect();
+                    let mut values_sql = Vec::with_capacity(count_in_chunk);
+                    for row in &chunk.rows {
+                        let vals: Vec<String> =
+                            row.iter().map(|cell| cell.as_sql_literal()).collect();
+                        values_sql.push(format!("({})", vals.join(", ")));
+                    }
+                    let insert_sql = format!(
+                        "INSERT INTO {} ({}) VALUES\n{};",
+                        quote_ident(&obj.name),
+                        cols_quoted.join(", "),
+                        values_sql.join(",\n")
+                    );
+                    db::execute_query(target.clone(), insert_sql, false, None).await?;
                 }
             }
 

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -144,6 +144,63 @@ pub fn start_mcp_server(shared: McpSharedState) -> anyhow::Result<McpServerHandl
         Ok(Err(e)) => anyhow::bail!("{e}"),
         Err(_) => anyhow::bail!("MCP server failed to start"),
     }
+}
+
+/// Processes newline-delimited JSON-RPC 2.0 MCP messages over an async stdio stream.
+pub async fn process_stdio_stream<R, W>(
+    reader: R,
+    mut writer: W,
+    shared: McpSharedState,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut lines = BufReader::new(reader).lines();
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(resp) = handle_json_rpc(trimmed, &shared).await {
+            let mut encoded = serde_json::to_string(&resp)?;
+            encoded.push('\n');
+            writer.write_all(encoded.as_bytes()).await?;
+            writer.flush().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Standalone `--mcp-stdio` entrypoint blocking until stdin EOF.
+pub fn run_mcp_stdio_blocking(read_only_override: Option<bool>) -> anyhow::Result<()> {
+    let mut settings = crate::settings::load_settings();
+    if let Some(ro) = read_only_override {
+        settings.mcp.read_only = ro;
+    }
+
+    let vault = match crate::crypto::try_auto_unlock() {
+        Some((_header, data, _secret)) => {
+            tracing::info!(
+                "rstablegui --mcp-stdio unlocked vault with {} connection(s)",
+                data.connections.len()
+            );
+            data
+        }
+        None => {
+            tracing::warn!(
+                "rstablegui --mcp-stdio could not auto-unlock vault (not created or passphrase required); starting with empty connection list"
+            );
+            VaultData::default()
+        }
+    };
+
+    let shared = McpSharedState::new(vault, settings.mcp);
+    db::rt().block_on(process_stdio_stream(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        shared,
+    ))
 }
 
 async fn handle_http_connection(mut stream: TcpStream, shared: McpSharedState) -> anyhow::Result<()> {
@@ -678,5 +735,29 @@ mod tests {
         assert_eq!(blocked_resp["result"]["isError"], true);
 
         let _ = std::fs::remove_file(db_path);
+    }
+
+    #[tokio::test]
+    async fn mcp_stdio_stream_processes_json_rpc_lines() {
+        let shared = McpSharedState::new(VaultData::default(), McpSettings::default());
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#, "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#, "\n",
+        );
+        let mut out = Vec::new();
+        process_stdio_stream(input.as_bytes(), &mut out, shared)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        // Notification produces no response; initialize + tools/list produce 2 JSON lines.
+        assert_eq!(lines.len(), 2);
+        let v1: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(v1["id"], 1);
+        assert_eq!(v1["result"]["serverInfo"]["name"], "rstablegui-mcp");
+        let v2: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(v2["id"], 2);
+        assert!(v2["result"]["tools"].as_array().unwrap().len() >= 5);
     }
 }

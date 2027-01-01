@@ -8,14 +8,36 @@ pub enum DbDriver {
     Sqlite,
     MongoDb,
     Redis,
+    MySql,
+    MariaDb,
+    CockroachDb,
+    ClickHouse,
+    DuckDb,
+    SqlServer,
+    Oracle,
+    Cassandra,
+    DynamoDb,
+    BigQuery,
+    Snowflake,
 }
 
 impl DbDriver {
-    pub const ALL: [DbDriver; 4] = [
+    pub const ALL: [DbDriver; 15] = [
         DbDriver::Postgres,
         DbDriver::Sqlite,
+        DbDriver::MySql,
+        DbDriver::MariaDb,
+        DbDriver::CockroachDb,
+        DbDriver::ClickHouse,
+        DbDriver::DuckDb,
+        DbDriver::SqlServer,
+        DbDriver::Oracle,
         DbDriver::MongoDb,
         DbDriver::Redis,
+        DbDriver::Cassandra,
+        DbDriver::DynamoDb,
+        DbDriver::BigQuery,
+        DbDriver::Snowflake,
     ];
 
     pub fn display_name(&self) -> &'static str {
@@ -24,6 +46,17 @@ impl DbDriver {
             DbDriver::Sqlite => "SQLite",
             DbDriver::MongoDb => "MongoDB",
             DbDriver::Redis => "Redis",
+            DbDriver::MySql => "MySQL",
+            DbDriver::MariaDb => "MariaDB",
+            DbDriver::CockroachDb => "CockroachDB",
+            DbDriver::ClickHouse => "ClickHouse",
+            DbDriver::DuckDb => "DuckDB",
+            DbDriver::SqlServer => "Microsoft SQL Server",
+            DbDriver::Oracle => "Oracle",
+            DbDriver::Cassandra => "Cassandra",
+            DbDriver::DynamoDb => "DynamoDB",
+            DbDriver::BigQuery => "BigQuery",
+            DbDriver::Snowflake => "Snowflake",
         }
     }
 
@@ -33,6 +66,17 @@ impl DbDriver {
             DbDriver::Sqlite => "SL",
             DbDriver::MongoDb => "MG",
             DbDriver::Redis => "RD",
+            DbDriver::MySql => "MY",
+            DbDriver::MariaDb => "MA",
+            DbDriver::CockroachDb => "CR",
+            DbDriver::ClickHouse => "CH",
+            DbDriver::DuckDb => "DK",
+            DbDriver::SqlServer => "MS",
+            DbDriver::Oracle => "OR",
+            DbDriver::Cassandra => "CS",
+            DbDriver::DynamoDb => "DY",
+            DbDriver::BigQuery => "BQ",
+            DbDriver::Snowflake => "SF",
         }
     }
 
@@ -42,15 +86,34 @@ impl DbDriver {
             DbDriver::Sqlite => "#0ea5e9",
             DbDriver::MongoDb => "#16a34a",
             DbDriver::Redis => "#dc2626",
+            DbDriver::MySql => "#00758f",
+            DbDriver::MariaDb => "#c0765a",
+            DbDriver::CockroachDb => "#6933ff",
+            DbDriver::ClickHouse => "#eab308",
+            DbDriver::DuckDb => "#f59e0b",
+            DbDriver::SqlServer => "#cc2927",
+            DbDriver::Oracle => "#ea580c",
+            DbDriver::Cassandra => "#0891b2",
+            DbDriver::DynamoDb => "#4338ca",
+            DbDriver::BigQuery => "#3b82f6",
+            DbDriver::Snowflake => "#0284c7",
         }
     }
 
     pub fn default_port(&self) -> u16 {
         match self {
             DbDriver::Postgres => 5432,
-            DbDriver::Sqlite => 0,
+            DbDriver::Sqlite | DbDriver::DuckDb => 0,
             DbDriver::MongoDb => 27017,
             DbDriver::Redis => 6379,
+            DbDriver::MySql | DbDriver::MariaDb => 3306,
+            DbDriver::CockroachDb => 26257,
+            DbDriver::ClickHouse => 8123,
+            DbDriver::SqlServer => 1433,
+            DbDriver::Oracle => 1521,
+            DbDriver::Cassandra => 9042,
+            DbDriver::DynamoDb => 8000,
+            DbDriver::BigQuery | DbDriver::Snowflake => 443,
         }
     }
 
@@ -60,25 +123,120 @@ impl DbDriver {
             DbDriver::Sqlite => "./local.db",
             DbDriver::MongoDb => "admin",
             DbDriver::Redis => "0",
+            DbDriver::MySql | DbDriver::MariaDb => "mysql",
+            DbDriver::CockroachDb => "defaultdb",
+            DbDriver::ClickHouse => "default",
+            DbDriver::DuckDb => "./analytics.duckdb",
+            DbDriver::SqlServer => "master",
+            DbDriver::Oracle => "FREEPDB1",
+            DbDriver::Cassandra => "system",
+            DbDriver::DynamoDb => "us-east-1",
+            DbDriver::BigQuery => "my-gcp-project",
+            DbDriver::Snowflake => "SNOWFLAKE_SAMPLE_DATA",
         }
     }
 
+    pub fn available_drivers(&self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            DbDriver::Postgres => &[
+                ("tokio-postgres", "tokio-postgres (Native)"),
+                ("psql", "psql (CLI)"),
+            ],
+            DbDriver::Sqlite => &[
+                ("rusqlite", "rusqlite (Bundled)"),
+                ("sqlite3", "sqlite3 (CLI)"),
+            ],
+            DbDriver::MongoDb => &[
+                ("mongodb", "mongodb (Native)"),
+                ("mongosh", "mongosh (CLI)"),
+            ],
+            DbDriver::Redis => &[
+                ("redis-rs", "redis-rs (Native)"),
+                ("redis-cli", "redis-cli (CLI)"),
+            ],
+            DbDriver::MySql => &[
+                ("mysql_async", "mysql_async (Native)"),
+                ("mysql", "mysql (CLI)"),
+            ],
+            DbDriver::MariaDb => &[
+                ("mysql_async", "mysql_async (MySQL Wire)"),
+                ("mariadb", "mariadb (CLI)"),
+            ],
+            DbDriver::CockroachDb => &[
+                ("tokio-postgres", "tokio-postgres (PG Wire)"),
+                ("cockroach", "cockroach sql (CLI)"),
+            ],
+            DbDriver::ClickHouse => &[
+                ("http", "ClickHouse HTTP JSON API"),
+                ("clickhouse-client", "clickhouse-client (CLI)"),
+            ],
+            DbDriver::DuckDb => &[
+                ("duckdb-cli", "DuckDB CLI (duckdb -json)"),
+            ],
+            DbDriver::SqlServer => &[
+                ("tiberius", "tiberius (Native TDS)"),
+                ("sqlcmd", "sqlcmd (CLI)"),
+            ],
+            DbDriver::Oracle => &[
+                ("ords", "Oracle ORDS REST API (HTTP)"),
+                ("sqlplus", "SQL*Plus (CLI)"),
+            ],
+            DbDriver::Cassandra => &[
+                ("scylla", "Scylla / CQL Native"),
+                ("cqlsh", "cqlsh (CLI)"),
+            ],
+            DbDriver::DynamoDb => &[
+                ("aws-http", "DynamoDB HTTP API (SigV4)"),
+                ("aws-cli", "AWS CLI (aws dynamodb)"),
+            ],
+            DbDriver::BigQuery => &[
+                ("bq-rest", "BigQuery REST API v2 (HTTP)"),
+                ("bq-cli", "Google Cloud CLI (bq)"),
+            ],
+            DbDriver::Snowflake => &[
+                ("snowflake-rest", "Snowflake SQL REST API v2"),
+                ("snowsql", "SnowSQL (CLI)"),
+            ],
+        }
+    }
+
+    pub fn default_driver_id(&self) -> &'static str {
+        self.available_drivers()[0].0
+    }
+
+    pub fn is_file_based(&self) -> bool {
+        matches!(self, DbDriver::Sqlite | DbDriver::DuckDb)
+    }
+
     pub fn is_sql(&self) -> bool {
-        matches!(self, DbDriver::Postgres | DbDriver::Sqlite)
+        !matches!(self, DbDriver::MongoDb | DbDriver::Redis | DbDriver::DynamoDb)
     }
 
     pub fn object_noun(&self) -> &'static str {
         match self {
-            DbDriver::Postgres | DbDriver::Sqlite => "Tables",
             DbDriver::MongoDb => "Collections",
             DbDriver::Redis => "Keys",
+            DbDriver::DynamoDb => "Tables",
+            DbDriver::BigQuery => "Datasets / Tables",
+            _ => "Tables",
         }
     }
 
     pub fn query_placeholder(&self) -> &'static str {
         match self {
-            DbDriver::Postgres => "SELECT * FROM your_table LIMIT 100;",
-            DbDriver::Sqlite => "SELECT * FROM your_table LIMIT 100;",
+            DbDriver::Postgres
+            | DbDriver::Sqlite
+            | DbDriver::MySql
+            | DbDriver::MariaDb
+            | DbDriver::CockroachDb
+            | DbDriver::ClickHouse
+            | DbDriver::DuckDb
+            | DbDriver::BigQuery
+            | DbDriver::Snowflake => "SELECT * FROM your_table LIMIT 100;",
+            DbDriver::SqlServer => "SELECT TOP 100 * FROM your_table;",
+            DbDriver::Oracle => "SELECT * FROM your_table FETCH FIRST 100 ROWS ONLY;",
+            DbDriver::Cassandra => "SELECT * FROM your_keyspace.your_table LIMIT 100;",
+            DbDriver::DynamoDb => "SELECT * FROM \"your_table\"\n-- Or JSON Scan: {\"TableName\": \"your_table\", \"Limit\": 50}",
             DbDriver::MongoDb => {
                 "db.your_collection.find({})\n// Or JSON command: {\"listCollections\": 1}"
             }
@@ -126,6 +284,8 @@ pub struct ConnectionConfig {
     pub tags: Vec<String>,
     pub color: String,
     pub driver: DbDriver,
+    #[serde(default)]
+    pub driver_variant: String,
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -148,13 +308,21 @@ impl ConnectionConfig {
             tags: Vec::new(),
             color: driver.badge_hex().to_string(),
             driver,
+            driver_variant: driver.default_driver_id().to_string(),
             host: match driver {
-                DbDriver::Sqlite => String::new(),
+                DbDriver::Sqlite | DbDriver::DuckDb => String::new(),
+                DbDriver::BigQuery => "bigquery.googleapis.com".to_string(),
+                DbDriver::Snowflake => "myorg-myaccount.snowflakecomputing.com".to_string(),
                 _ => "127.0.0.1".to_string(),
             },
             port: driver.default_port(),
             username: match driver {
                 DbDriver::Postgres => "postgres".to_string(),
+                DbDriver::MySql | DbDriver::MariaDb | DbDriver::CockroachDb => "root".to_string(),
+                DbDriver::ClickHouse => "default".to_string(),
+                DbDriver::SqlServer => "sa".to_string(),
+                DbDriver::Oracle => "system".to_string(),
+                DbDriver::Cassandra => "cassandra".to_string(),
                 _ => String::new(),
             },
             password: String::new(),
@@ -167,9 +335,17 @@ impl ConnectionConfig {
         }
     }
 
+    pub fn effective_driver_variant(&self) -> &str {
+        if self.driver_variant.trim().is_empty() {
+            self.driver.default_driver_id()
+        } else {
+            self.driver_variant.as_str()
+        }
+    }
+
     pub fn subtitle(&self) -> String {
         match self.driver {
-            DbDriver::Sqlite => {
+            DbDriver::Sqlite | DbDriver::DuckDb => {
                 if self.database.is_empty() {
                     ":memory:".to_string()
                 } else {
@@ -187,6 +363,7 @@ impl ConnectionConfig {
 
     pub fn same_endpoint(&self, other: &Self) -> bool {
         self.driver == other.driver
+            && self.effective_driver_variant() == other.effective_driver_variant()
             && self.host == other.host
             && self.port == other.port
             && self.username == other.username
@@ -421,7 +598,56 @@ impl Default for McpSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedTableFilter {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    #[serde(default)]
+    pub object_name: Option<String>,
+    pub where_clause: String,
+    #[serde(default)]
+    pub sort_columns: Vec<(String, bool)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct KeybindingsConfig {
+    pub command_palette: String,
+    pub run_query: String,
+    pub commit_edits: String,
+    pub refresh_data: String,
+    pub explain_query: String,
+    pub format_sql: String,
+    pub toggle_safe_mode: String,
+    pub new_connection: String,
+    pub close_tab: String,
+}
+
+impl Default for KeybindingsConfig {
+    fn default() -> Self {
+        let mod_prefix = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        Self {
+            command_palette: format!("{mod_prefix}+k"),
+            run_query: format!("{mod_prefix}+enter"),
+            commit_edits: format!("{mod_prefix}+s"),
+            refresh_data: format!("{mod_prefix}+r"),
+            explain_query: format!("{mod_prefix}+e"),
+            format_sql: format!("{mod_prefix}+shift+f"),
+            toggle_safe_mode: format!("{mod_prefix}+shift+p"),
+            new_connection: format!("{mod_prefix}+n"),
+            close_tab: format!("{mod_prefix}+w"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub theme_preset: ThemePreset,
     pub ui_font_family: String,
@@ -432,6 +658,8 @@ pub struct AppSettings {
     pub show_line_numbers: bool,
     pub confirm_destructive_queries: bool,
     pub mcp: McpSettings,
+    pub keybindings: KeybindingsConfig,
+    pub saved_filters: Vec<SavedTableFilter>,
 }
 
 impl Default for AppSettings {
@@ -446,6 +674,8 @@ impl Default for AppSettings {
             show_line_numbers: true,
             confirm_destructive_queries: true,
             mcp: McpSettings::default(),
+            keybindings: KeybindingsConfig::default(),
+            saved_filters: Vec::new(),
         }
     }
 }

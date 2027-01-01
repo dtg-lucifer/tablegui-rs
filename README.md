@@ -2,13 +2,16 @@
 
 A minimalistic, TablePlus-inspired multi-database client built with **Rust** and **GPUI (`gpui 0.3.0`)**.
 
-Supports **PostgreSQL**, **SQLite**, **MongoDB**, and **Redis** with hardware-accelerated rendering, an encrypted credential vault (SSH Ed25519 / GPG / Manual Ed25519), Zed-style colored tabs, an embedded **MCP server**, cross-engine database migration, and zero-overhead developer tooling.
+Supports **PostgreSQL**, **SQLite**, **MongoDB**, **Redis**, **MySQL / MariaDB**, **CockroachDB**, **ClickHouse**, **DuckDB**, **Microsoft SQL Server**, **Oracle**, **Cassandra**, **DynamoDB**, **BigQuery**, and **Snowflake** with hardware-accelerated rendering, an encrypted credential vault (SSH Ed25519 / GPG / Manual Ed25519), Zed-style colored tabs, an embedded **MCP server** (HTTP & `--mcp-stdio`), interactive ER diagrams, integrated database backups, cross-engine migration, and zero-overhead developer tooling.
+
+> **⚠️ Windows Compatibility & Collaboration Notice:** The Windows build has not been thoroughly tested yet, so there can always be bugs or platform-specific issues on Windows. We warmly welcome testers, bug reports, pull requests, and collaborators for this project — please open an issue or PR if you'd like to help test or contribute!
 
 ---
 
 ## Table of Contents
 
 - [Screenshots](#screenshots) (full tour in [GALLERY.md](GALLERY.md))
+- [Features](#features)
 - [Highlights](#highlights)
 - [Installation](#installation)
   - [Option 1: Install from GitHub Releases (Prebuilt Binaries)](#option-1-install-from-github-releases-prebuilt-binaries)
@@ -23,25 +26,43 @@ Supports **PostgreSQL**, **SQLite**, **MongoDB**, and **Redis** with hardware-ac
 ## Screenshots
 
 ### Connection Manager & Folder Organization
-Organize PostgreSQL, SQLite, MongoDB, and Redis connections into collapsible folders with tags, custom tab colors, `Shift+Click` range multi-select, drag-and-drop grouping, and live connection testing.
+Organize connections across 15 database engines into collapsible folders with tags, custom tab colors, `Shift+Click` range multi-select, drag-and-drop grouping, and live connection testing.
 
 ![Connections Manager](docs/screenshots/connections.png)
 
 ### Workspace, Data Browser & Foreign-Key Drill-Down
-Virtualized data grid with Zed-style colored tabs, clickable foreign-key chips (`->`), stacked **Foreign Key Inspector** sidebar, and bottom inline cell editing.
+Virtualized data grid with Zed-style colored tabs, inline cell double-click editing & staging queue, multi-column sorting, filter bookmarks, clickable foreign-key chips (`->`), stacked **Foreign Key Inspector** sidebar, and rich cell viewers.
 
 ![PostgreSQL Data Browser & FK Drill-Down](docs/screenshots/postgres-data-fk.png)
 
-> **More Screenshots:** View the full gallery covering **First-Launch Vault Setup**, **URL Import**, **PII Safe Mode**, **Structure & Schema Health Advisor**, **Codegen**, **SQL Editor & EXPLAIN**, **Redis Multi-Type Browser**, **Command Palette**, **Database Migration**, and **Settings & Embedded MCP Server** in **[GALLERY.md](GALLERY.md)**.
+> **More Screenshots:** View the full gallery covering **First-Launch Vault Setup**, **URL Import**, **PII Safe Mode**, **Rich Cell Viewers**, **ER Diagram**, **Structure & Schema Health Advisor**, **Codegen**, **SQL Editor & EXPLAIN**, **Redis Multi-Type Browser**, **Command Palette**, **Database Migration**, **Backup & Restore**, and **Settings / Keybindings / Embedded MCP Server** in **[GALLERY.md](GALLERY.md)**.
+
+---
+
+## Features
+
+1. **15 Database Engines & Driver Selection**: Connect to **PostgreSQL**, **SQLite**, **MySQL**, **MariaDB**, **CockroachDB**, **ClickHouse**, **DuckDB**, **Microsoft SQL Server**, **Oracle**, **MongoDB**, **Redis**, **Cassandra**, **DynamoDB**, **BigQuery**, and **Snowflake** using searchable **Database Engine** and **Driver** dropdowns in the connection creator.
+2. **Encrypted Credentials Vault**: All saved connection configurations and passwords are encrypted on disk (`0600`) via **OpenSSH Ed25519**, **GnuPG**, or **Manual Ed25519** (X25519 ECDH + HKDF-SHA256 + ChaCha20-Poly1305 AEAD).
+3. **TablePlus-Style Connection Manager**: Searchable sidebar, collapsible folders, `Shift+Click` / `Ctrl+Click` multi-select, bulk drag-and-drop organization, colored tags, URI import (`postgres://`, `mysql://`, `sqlite://`, etc.), and one-click CLI command copy (`psql`, `mysql`, `mongosh`, `redis-cli`, etc.).
+4. **Inline Grid Editing & Staging Queue**: Double-click any grid cell to edit inline, add rows via the **Grid Row Composer** (`+ Row`), duplicate existing rows into the composer, highlight dirty cells/rows, preview generated SQL (`BEGIN; ... COMMIT;`), and batch-commit (`Ctrl/Cmd+S`) or discard changes.
+5. **Multi-Column Sorting, Filter Bookmarks & Live Auto-Refresh**: `Shift+Click` multiple column headers for multi-column sorting, save named `WHERE` filter & sort presets under **Bookmarks**, and toggle **Live 5s** auto-refresh for real-time monitoring.
+6. **Rich Cell Viewers**: Inspect complex cell values with a collapsible **JSON Tree Viewer**, **Hex / Binary Viewer**, **Image Preview** (PNG, JPEG, GIF, WebP, SVG & Base64), and **Geometry / GIS Viewer** (WKT & GeoJSON 2D vector canvas).
+7. **Interactive ER Diagram Visualizer**: Explore table schemas, primary/foreign-key columns, and Bezier foreign-key relationship edges on a zoomable ER canvas with Mermaid `erDiagram` export.
+8. **Foreign-Key Drill-Down & PII Safe Mode**: Follow clickable foreign-key chips into a stacked right-hand inspector sidebar, and toggle **Mask PII** to redact sensitive columns in grids and exports (`CSV`, `JSON`, `SQL INSERTs`).
+9. **SQL / Query Editors, Snippets & Schema Tools**: `sqlparser` inline diagnostics, dialect-aware autocomplete, one-click `Explain` plans, **SQL Snippets**, **Schema Health Advisor**, **Schema-Aware Seed SQL**, and syntax-highlighted **Schema-to-Code Generation** (`Rust`, `TypeScript`, `Go`, `SQL DDL`).
+10. **Integrated Backup & Restore Wrappers**: Run `pg_dump` / `pg_restore` / `psql`, `mongodump` / `mongorestore`, and native online SQLite `.backup` / restore workflows with live command preview.
+11. **Cross-Engine Database Migration**: Translate schemas and copy batched rows across SQL, MongoDB, and Redis connections with progress tracking and logs.
+12. **Embedded MCP Server (HTTP & `--mcp-stdio`)**: Expose guarded schema inspection and query tools over local HTTP JSON-RPC 2.0 (`127.0.0.1:7432/mcp`) or standalone `--mcp-stdio` stdin/stdout transport for AI agents.
+13. **User-Remappable Keybindings & Theme/Font Customization**: Interactive keystroke recorder for all global and workspace shortcuts (`Settings -> Keybindings`), 4 surface themes, and OS system font pickers.
 
 ---
 
 ## Highlights
 
-- **4 Database Engines**: PostgreSQL (`tokio-postgres`), SQLite (`rusqlite` bundled), MongoDB (`mongodb`), and Redis (`redis`).
-- **TablePlus-Style Workspace**: Virtualized data grid (`DataTable`), column sorting/resizing, foreign-key drill-down sidebar, inline cell editing & deletion, right-click row/table context menus, and **PII Safe Mode** (`Mask PII`) for screen-sharing.
+- **15 Database Engines**: Native pure-Rust drivers (`tokio-postgres`, `rusqlite`, `mysql_async`, `tiberius`, `scylla`, `mongodb`, `redis`), HTTP/REST/SigV4 adapters (ClickHouse, Oracle ORDS, DynamoDB, BigQuery, Snowflake), and CLI driver options (DuckDB, `psql`, `mysql`, etc.).
+- **TablePlus-Style Workspace**: Virtualized data grid (`DataTable`), multi-column sorting, inline double-click editing with staging queue (`Cmd/Ctrl+S`), Grid Row Composer, filter bookmarks, rich cell viewers, ER diagram visualizer, foreign-key drill-down sidebar, and **PII Safe Mode** (`Mask PII`).
 - **Engine-Specific Query Editors & Autocomplete**:
-  - **PostgreSQL / SQLite**: `sqlparser` live diagnostics, SQL keyword/table/column autocomplete, `Explain` (`EXPLAIN` / `EXPLAIN QUERY PLAN`), basic SQL formatter, and `Ctrl+Enter` execution.
+  - **SQL Engines**: `sqlparser` live diagnostics, keyword/table/column autocomplete, `Explain` (`EXPLAIN` / `EXPLAIN QUERY PLAN`), SQL Snippets, basic SQL formatter, and `Ctrl+Enter` execution.
   - **Redis**: Command & live key autocomplete (`RedisCompletionProvider`) with multi-type browser (`string`, `hash`, `list`, `set`, `zset`).
   - **MongoDB**: Collection & query helper autocomplete (`MongoCompletionProvider`) with document flattening.
 - **Zero-Overhead Schema Tools**:
@@ -49,9 +70,9 @@ Virtualized data grid with Zed-style colored tabs, clickable foreign-key chips (
   - **Syntax-Highlighted Schema-to-Code Generator**: Instant `Rust`, `TypeScript`, `Go`, and `SQL DDL` generation from table metadata.
   - **Schema-Aware Seed SQL**: Generates ready-to-run `INSERT` rows respecting PostgreSQL/SQLite `CHECK` constraints, `pg_enum` labels, `varchar(N)` limits, defaults, and sampled parent foreign keys.
   - **Export**: Unified CSV, JSON, and SQL `INSERT` exports (saved to Downloads/Home and copied to clipboard).
-- **Global Command Palette (`Ctrl+K` / `Cmd+K`)**: Jump immediately to open tabs, saved connections, **Migration**, or **Settings & MCP**.
-- **Embedded MCP Server**: Local HTTP JSON-RPC 2.0 server (`http://127.0.0.1:7432/mcp` by default) with Bearer auth, read-only guard, allowlists, and live request log.
-- **Database Migration**: Cross-engine schema translation and batched data copy across PostgreSQL, SQLite, MongoDB, and Redis.
+- **Global Command Palette (`Ctrl+K` / `Cmd+K`, Remappable)**: Jump immediately to open tabs, saved connections, **Migration**, **Backup & Restore**, or **Settings & MCP**.
+- **Embedded MCP Server**: Local HTTP JSON-RPC 2.0 server (`http://127.0.0.1:7432/mcp` by default) and standalone `--mcp-stdio` CLI mode with Bearer auth, read-only guard, allowlists, and live request log.
+- **Database Migration & Backup/Restore**: Cross-engine schema translation and batched data copy, plus integrated `pg_dump` / `pg_restore`, `mongodump` / `mongorestore`, and SQLite `.backup`.
 
 See [FEATURES.md](FEATURES.md) for the complete feature inventory and roadmap.
 
@@ -161,4 +182,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\uninstall-windows.ps1 -PurgeC
 ## CI/CD Workflows
 
 - **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Validates `packaging/linux/rstablegui.desktop`, checks compilation (`cargo check --all-targets`), runs tests (`cargo test`), and verifies release builds on both `ubuntu-latest` and `windows-latest`.
-- **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)): Triggered automatically on pushes to `main`/`master` and on `v*` tags; builds `rstablegui-linux-x86_64.tar.gz` and `rstablegui-windows-x86_64.zip` and publishes them to the GitHub **Releases** tab.
+- **Release** ([`.github/workflows/release.yml`](.github/workflows/release.yml)): Triggered automatically on pushes to `main`/`master` and on `v*` tags; builds `rstablegui-linux-x86_64.tar.gz` and `rstablegui-windows-x86_64.zip` and publishes them inside a full GitHub Release named `Latest-v<Cargo.toml version>`.

@@ -1,6 +1,8 @@
 use crate::crypto::{self, EncryptedVaultFile, UnlockSecret};
+use crate::keybindings;
 use crate::mcp::{self, McpServerHandle, McpSharedState};
 use crate::models::{AppSettings, ConnectionConfig, VaultData};
+use crate::ui::backup_view::BackupView;
 use crate::ui::components::{
     BadgeTone, btn_icon, btn_outline, driver_badge, rail_nav_button, shadcn_badge,
 };
@@ -10,7 +12,7 @@ use crate::ui::mcp_view::{McpView, McpViewEvent};
 use crate::ui::migration_view::MigrationView;
 use crate::ui::settings_view::{SettingsEvent, SettingsView};
 use crate::ui::theme::{apply_settings_to_theme, parse_hex_hsla};
-use crate::ui::workspace::ConnectionWorkspace;
+use crate::ui::workspace::{ConnectionWorkspace, WorkspaceEvent, WorkspaceMode};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -29,6 +31,7 @@ enum PaletteAction {
     OpenConn(ConnectionConfig),
     GoConnections,
     GoMigration,
+    GoBackup,
     GoSettings,
 }
 
@@ -37,6 +40,7 @@ pub enum ActivePage {
     Connections,
     Workspace(String), // tab_id
     Migration,
+    Backup,
     Settings,
 }
 
@@ -56,6 +60,7 @@ pub struct AppShell {
     pub gate_view: Option<Entity<VaultGateView>>,
     pub conn_manager: Option<Entity<ConnectionManagerView>>,
     pub migration_view: Option<Entity<MigrationView>>,
+    pub backup_view: Option<Entity<BackupView>>,
     pub mcp_view: Option<Entity<McpView>>,
     pub settings_view: Option<Entity<SettingsView>>,
 
@@ -102,36 +107,135 @@ impl AppShell {
 
         let weak_shell = cx.entity().downgrade();
         let key_intercept_sub = cx.intercept_keystrokes(move |ev, window, cx| {
-            let k = &ev.keystroke.key;
-            let mods = &ev.keystroke.modifiers;
-            if k.eq_ignore_ascii_case("k")
-                && (mods.control || mods.platform)
-                && !mods.alt
-                && !mods.shift
-            {
-                cx.stop_propagation();
-                if let Some(ent) = weak_shell.upgrade() {
-                    let _ = ent.update(cx, |this, cx| {
-                        this.toggle_palette(window, cx);
-                    });
-                }
+            let Some(ent) = weak_shell.upgrade() else {
                 return;
-            }
-            if k.eq_ignore_ascii_case("escape") {
-                if let Some(ent) = weak_shell.upgrade() {
-                    let closed = ent.update(cx, |this, cx| {
-                        if this.palette_open {
-                            this.palette_open = false;
-                            cx.notify();
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if closed {
-                        cx.stop_propagation();
+            };
+            let ks = ev.keystroke.clone();
+            let handled = ent.update(cx, |this, cx| {
+                // If Settings -> Keybindings is recording a new shortcut, let it capture first.
+                if let Some(sv) = &this.settings_view {
+                    let captured = sv.update(cx, |v, cx| v.capture_recorded_keystroke(&ks, cx));
+                    if captured {
+                        return true;
                     }
                 }
+
+                if ks.key.eq_ignore_ascii_case("escape") {
+                    if this.palette_open {
+                        this.palette_open = false;
+                        cx.notify();
+                        return true;
+                    }
+                    if let ActivePage::Workspace(tid) = &this.active_page {
+                        if let Some(tab) = this.open_tabs.iter().find(|t| &t.tab_id == tid) {
+                            let ws_handled = tab.workspace.update(cx, |ws, cx| {
+                                if ws.cell_viewer.is_some() {
+                                    ws.cell_viewer = None;
+                                    cx.notify();
+                                    true
+                                } else if ws.inline_edit.is_some() {
+                                    ws.cancel_inline_edit(cx);
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if ws_handled {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+
+                if !this.unlocked {
+                    return false;
+                }
+
+                let kb = this.settings.keybindings.clone();
+                if keybindings::matches_shortcut(&ks, &kb.command_palette) {
+                    this.toggle_palette(window, cx);
+                    return true;
+                }
+                if keybindings::matches_shortcut(&ks, &kb.new_connection) {
+                    this.active_page = ActivePage::Connections;
+                    if let Some(cm) = &this.conn_manager {
+                        cm.update(cx, |cm, cx| {
+                            cm.create_new_connection(
+                                crate::models::DbDriver::Postgres,
+                                None,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                    cx.notify();
+                    return true;
+                }
+                if keybindings::matches_shortcut(&ks, &kb.close_tab) {
+                    if let ActivePage::Workspace(tid) = this.active_page.clone() {
+                        this.close_tab(&tid, cx);
+                        return true;
+                    }
+                }
+
+                if let ActivePage::Workspace(tid) = &this.active_page {
+                    if let Some(tab) = this.open_tabs.iter().find(|t| &t.tab_id == tid) {
+                        let ws = tab.workspace.clone();
+                        if keybindings::matches_shortcut(&ks, &kb.commit_edits) {
+                            ws.update(cx, |ws, cx| {
+                                if ws.pending_changes_count() > 0 {
+                                    ws.commit_staged_changes(cx);
+                                }
+                            });
+                            return true;
+                        }
+                        if keybindings::matches_shortcut(&ks, &kb.run_query) {
+                            ws.update(cx, |ws, cx| {
+                                if ws.mode == WorkspaceMode::Sql {
+                                    ws.run_sql_query(cx);
+                                }
+                            });
+                            return true;
+                        }
+                        if keybindings::matches_shortcut(&ks, &kb.refresh_data) {
+                            ws.update(cx, |ws, cx| {
+                                ws.load_data(cx);
+                            });
+                            return true;
+                        }
+                        if keybindings::matches_shortcut(&ks, &kb.explain_query) {
+                            ws.update(cx, |ws, cx| {
+                                if ws.mode == WorkspaceMode::Sql {
+                                    ws.run_explain_query(cx);
+                                }
+                            });
+                            return true;
+                        }
+                        if keybindings::matches_shortcut(&ks, &kb.format_sql) {
+                            ws.update(cx, |ws, cx| {
+                                if ws.mode == WorkspaceMode::Sql && ws.config.driver.is_sql() {
+                                    let fmt = crate::sql_intel::format_sql_basic(
+                                        &ws.sql_editor.read(cx).value(),
+                                    );
+                                    ws.sql_editor
+                                        .update(cx, |ed, cx| ed.set_value(&fmt, window, cx));
+                                }
+                            });
+                            return true;
+                        }
+                        if keybindings::matches_shortcut(&ks, &kb.toggle_safe_mode) {
+                            ws.update(cx, |ws, cx| {
+                                ws.toggle_safe_mode(cx);
+                            });
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            if handled {
+                cx.stop_propagation();
             }
         });
 
@@ -144,6 +248,7 @@ impl AppShell {
             gate_view: None,
             conn_manager: None,
             migration_view: None,
+            backup_view: None,
             mcp_view: None,
             settings_view: None,
             open_tabs: Vec::new(),
@@ -225,6 +330,7 @@ impl AppShell {
         });
 
         let mig = cx.new(|_| MigrationView::new(data.connections.clone()));
+        let bkp = cx.new(|cx| BackupView::new(data.connections.clone(), window, cx));
 
         self.restart_mcp_server();
         let mcp_running = self.mcp_handle.is_some();
@@ -269,8 +375,10 @@ impl AppShell {
             SettingsEvent::Updated(new_settings) => {
                 this.settings = new_settings.clone();
                 for tab in &this.open_tabs {
-                    tab.workspace.update(cx, |ws, _| {
+                    tab.workspace.update(cx, |ws, cx| {
                         ws.page_size = new_settings.page_size.max(25);
+                        ws.keybindings = new_settings.keybindings.clone();
+                        cx.notify();
                     });
                 }
                 cx.notify();
@@ -291,6 +399,7 @@ impl AppShell {
 
         self.conn_manager = Some(cm);
         self.migration_view = Some(mig);
+        self.backup_view = Some(bkp);
         self.mcp_view = Some(mcp_v);
         self.settings_view = Some(set_v);
         self.active_page = ActivePage::Connections;
@@ -302,6 +411,9 @@ impl AppShell {
         self.mcp_shared.update_vault(new_data.clone());
         if let Some(mig) = &self.migration_view {
             mig.update(cx, |m, cx| m.update_connections(new_data.connections.clone(), cx));
+        }
+        if let Some(bkp) = &self.backup_view {
+            bkp.update(cx, |b, cx| b.update_connections(new_data.connections.clone(), cx));
         }
         if let Some(mv) = &self.mcp_view {
             let running = self.mcp_handle.is_some();
@@ -354,20 +466,25 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let page_size = self.settings.page_size;
+        let kb = self.settings.keybindings.clone();
+        let filters = self.settings.saved_filters.clone();
         // Focus existing tab if already open for the same connection ID; recreate if endpoint changed
-        if let Some(existing) = self
+        if let Some(idx) = self
             .open_tabs
-            .iter_mut()
-            .find(|t| t.connection.id == conn.id)
+            .iter()
+            .position(|t| t.connection.id == conn.id)
         {
-            let same_endpoint = existing.connection.same_endpoint(&conn);
-            existing.connection = conn.clone();
+            let same_endpoint = self.open_tabs[idx].connection.same_endpoint(&conn);
+            let tid = self.open_tabs[idx].tab_id.clone();
+            self.open_tabs[idx].connection = conn.clone();
             if !same_endpoint {
-                let tid = existing.tab_id.clone();
-                existing.workspace =
-                    cx.new(|cx| ConnectionWorkspace::new(tid, conn, page_size, window, cx));
+                let ws = cx.new(|cx| {
+                    ConnectionWorkspace::new(tid.clone(), conn, page_size, kb, filters, window, cx)
+                });
+                self.subscribe_workspace(&ws, window, cx);
+                self.open_tabs[idx].workspace = ws;
             }
-            self.active_page = ActivePage::Workspace(existing.tab_id.clone());
+            self.active_page = ActivePage::Workspace(tid);
             cx.notify();
             return;
         }
@@ -375,7 +492,9 @@ impl AppShell {
         let tab_id = Uuid::new_v4().to_string();
         let tid = tab_id.clone();
         let cfg = conn.clone();
-        let workspace = cx.new(|cx| ConnectionWorkspace::new(tid, cfg, page_size, window, cx));
+        let workspace =
+            cx.new(|cx| ConnectionWorkspace::new(tid, cfg, page_size, kb, filters, window, cx));
+        self.subscribe_workspace(&workspace, window, cx);
 
         self.open_tabs.push(OpenTab {
             tab_id: tab_id.clone(),
@@ -384,6 +503,34 @@ impl AppShell {
         });
         self.active_page = ActivePage::Workspace(tab_id);
         cx.notify();
+    }
+
+    fn subscribe_workspace(
+        &mut self,
+        ws: &Entity<ConnectionWorkspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe_in(ws, window, |this, _, ev: &WorkspaceEvent, _, cx| {
+            match ev {
+                WorkspaceEvent::SaveFilter(flt) => {
+                    this.settings.saved_filters.push(flt.clone());
+                    let _ = crate::settings::save_settings(&this.settings);
+                }
+                WorkspaceEvent::DeleteFilter(id) => {
+                    this.settings.saved_filters.retain(|f| &f.id != id);
+                    let _ = crate::settings::save_settings(&this.settings);
+                }
+            }
+            let filters = this.settings.saved_filters.clone();
+            for tab in &this.open_tabs {
+                tab.workspace.update(cx, |w, cx| {
+                    w.saved_filters = filters.clone();
+                    cx.notify();
+                });
+            }
+        });
+        self._subs.push(sub);
     }
 
     fn close_other_tabs(&mut self, keep_tab_id: &str, cx: &mut Context<Self>) {
@@ -456,13 +603,19 @@ impl AppShell {
             ),
             (
                 "Database Migration",
-                "Copy schema and data between any PostgreSQL / SQLite / MongoDB / Redis sources",
+                "Copy schema and data between any supported database sources",
                 "VIEW",
                 PaletteAction::GoMigration,
             ),
             (
+                "Database Backup & Restore",
+                "pg_dump / pg_restore, mongodump / mongorestore, and SQLite .backup",
+                "VIEW",
+                PaletteAction::GoBackup,
+            ),
+            (
                 "Settings & MCP Server",
-                "Appearance, Editor, Vault encryption, and MCP Server settings",
+                "Appearance, Editor, Keybindings, Vault encryption, and MCP Server",
                 "VIEW",
                 PaletteAction::GoSettings,
             ),
@@ -496,6 +649,9 @@ impl AppShell {
             }
             PaletteAction::GoMigration => {
                 self.active_page = ActivePage::Migration;
+            }
+            PaletteAction::GoBackup => {
+                self.active_page = ActivePage::Backup;
             }
             PaletteAction::GoSettings => {
                 self.active_page = ActivePage::Settings;
@@ -808,6 +964,19 @@ impl Render for AppShell {
                             this.active_page = ActivePage::Migration;
                             cx.notify();
                         })),
+                    )
+                    .child(
+                        rail_nav_button(
+                            "rail-backup",
+                            AssetIcon::FolderOpen,
+                            "Backup & Restore",
+                            self.active_page == ActivePage::Backup,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_page = ActivePage::Backup;
+                            cx.notify();
+                        })),
                     ),
             )
             .child(
@@ -840,6 +1009,11 @@ impl Render for AppShell {
                 .unwrap_or_else(|| div().into_any_element()),
             ActivePage::Migration => self
                 .migration_view
+                .clone()
+                .map(|v| v.into_any_element())
+                .unwrap_or_else(|| div().into_any_element()),
+            ActivePage::Backup => self
+                .backup_view
                 .clone()
                 .map(|v| v.into_any_element())
                 .unwrap_or_else(|| div().into_any_element()),
@@ -1048,11 +1222,19 @@ impl Render for AppShell {
                             .child(format!("Vault: {vault_label}"))
                             .child(mcp_label)
                             .child(
-                                btn_outline("status-palette-btn", "Quick Jump (Ctrl+K)")
-                                    .xs()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_palette(window, cx);
-                                    })),
+                                btn_outline(
+                                    "status-palette-btn",
+                                    format!(
+                                        "Quick Jump ({})",
+                                        keybindings::format_shortcut_display(
+                                            &self.settings.keybindings.command_palette
+                                        )
+                                    ),
+                                )
+                                .xs()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_palette(window, cx);
+                                })),
                             ),
                     )
                     .child(active_conn_label),

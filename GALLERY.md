@@ -8,10 +8,11 @@ Back to [README.md](README.md) · Full feature inventory in [FEATURES.md](FEATUR
 
 ## Table of Contents
 - [Onboarding & Connection Management](#onboarding--connection-management)
-- [PostgreSQL Workspace](#postgresql-workspace)
+- [PostgreSQL & SQLite Workspaces](#postgresql--sqlite-workspaces)
+- [Rich Cell Viewers & ER Diagram](#rich-cell-viewers--er-diagram)
 - [Redis Workspace](#redis-workspace)
-- [Navigation & Cross-Engine Migration](#navigation--cross-engine-migration)
-- [Settings & Embedded MCP Server](#settings--embedded-mcp-server)
+- [Navigation, Migration & Backup / Restore](#navigation-migration--backup--restore)
+- [Settings, Keybindings & Embedded MCP Server](#settings-keybindings--embedded-mcp-server)
 
 ---
 
@@ -27,6 +28,11 @@ Organize PostgreSQL, SQLite, MongoDB, and Redis connections into collapsible fol
 
 ![Connections Manager](docs/screenshots/connections.png)
 
+### Connection Creator — 15 Database Engines & Driver Selection
+Select from 15 database engines (**PostgreSQL**, **SQLite**, **MySQL**, **MariaDB**, **CockroachDB**, **ClickHouse**, **DuckDB**, **Microsoft SQL Server**, **Oracle**, **MongoDB**, **Redis**, **Cassandra**, **DynamoDB**, **BigQuery**, **Snowflake**) and choose the connection driver (`Native`, `HTTP/REST`, `SigV4`, or `CLI`) from searchable dropdowns, or copy the CLI command in one click.
+
+![Connection Creator Engine & Driver Dropdowns](docs/screenshots/connection-engines-dropdown.png)
+
 ### Import Connection from URL
 Quickly import database URIs (`postgres://...`, `redis://...`, `mongodb://...`, `sqlite://...`) directly into the connection form.
 
@@ -34,7 +40,12 @@ Quickly import database URIs (`postgres://...`, `redis://...`, `mongodb://...`, 
 
 ---
 
-## PostgreSQL Workspace
+## PostgreSQL & SQLite Workspaces
+
+### Inline Grid Editing, Staging Queue, Multi-Column Sorting & Bookmarks
+Double-click cells directly in the grid to edit inline, compose new rows (`+ Row`), duplicate rows, highlight dirty cells, preview pending SQL (`Preview SQL`), and batch-commit (`Ctrl+S` / `Cmd+S`) or discard changes alongside `Shift+Click` multi-column sorting, filter bookmarks, and `Live 5s` auto-refresh.
+
+![Inline Editing & Staging Queue](docs/screenshots/data-staging-multisort.png)
 
 ### Data Browser, Inline Cell Editor & Foreign-Key Drill-Down Sidebar
 Virtualized data grid with Zed-style colored tabs, clickable foreign-key chips (`->`), a stacked right-hand **Foreign Key Inspector** sidebar, and bottom inline cell editing (`Update Cell`, `Set NULL`, `Delete Row`).
@@ -68,6 +79,22 @@ Run `EXPLAIN` directly on the active query and recall previous executions from t
 
 ---
 
+## Rich Cell Viewers & ER Diagram
+
+### Rich Cell Viewers (JSON Tree, Hex / Binary, Image & Geometry / GIS)
+Inspect complex cell values with a collapsible **JSON Tree Viewer**, **Hex / Binary** offset dump, **Image Preview** (PNG, JPEG, GIF, WebP, SVG & Base64), and **Geometry / GIS** 2D vector canvas for WKT and GeoJSON geometries.
+
+![Rich Cell Viewer - JSON Tree](docs/screenshots/rich-cell-viewer.png)
+
+![Rich Cell Viewer - Geometry / GIS](docs/screenshots/rich-gis-viewer.png)
+
+### Interactive ER Diagram Visualizer
+Explore table schemas, primary/foreign-key columns, and Bezier foreign-key relationship edges on a zoomable ER canvas with Mermaid `erDiagram` export.
+
+![ER Diagram Visualizer](docs/screenshots/er-diagram.png)
+
+---
+
 ## Redis Workspace
 
 ### Multi-Type Redis Key Browser (`hash`, `set`, `zset`, `list`, `string`)
@@ -84,21 +111,26 @@ Execute Redis commands such as `ZRANGE ... WITHSCORES` directly in the editor an
 
 ---
 
-## Navigation & Cross-Engine Migration
+## Navigation, Migration & Backup / Restore
 
 ### Global Command Palette (`Ctrl+K` / `Cmd+K`)
-Jump immediately to open workspace tabs, saved connections, **Database Migration**, or **Settings & MCP**.
+Jump immediately to open workspace tabs, saved connections, **Database Migration**, **Backup & Restore**, or **Settings & MCP**.
 
 ![Global Command Palette](docs/screenshots/command-palette.png)
 
 ### Cross-Engine Database Migration
-Inspect source objects across PostgreSQL, SQLite, MongoDB, and Redis, configure DDL/truncation/copy options, and run batched migrations with live transfer logs.
+Inspect source objects across engines, configure DDL/truncation/copy options, and run batched migrations with live transfer logs.
 
 ![Database Migration](docs/screenshots/migration.png)
 
+### Database Backup & Restore
+Integrated `pg_dump` / `pg_restore` / `psql`, `mongodump` / `mongorestore`, and SQLite online `.backup` workflows with live command preview.
+
+![Database Backup & Restore](docs/screenshots/backup-restore.png)
+
 ---
 
-## Settings & Embedded MCP Server
+## Settings, Keybindings & Embedded MCP Server
 
 ### Appearance & Theme Presets
 Switch instantly between `TablePlus Dark`, `TablePlus Light`, `Zed One Dark`, and `Midnight Slate`.
@@ -115,8 +147,13 @@ Configure default pagination size, editor line numbers, and destructive query co
 
 ![Settings - Editor & Data Grid](docs/screenshots/settings-editor-grid.png)
 
-### Embedded MCP Server & Live Agent Request Log
-Expose guarded schema inspection and read-only query tools (`list_connections`, `list_objects`, `describe_object`, `query`, `sample_data`) over HTTP JSON-RPC 2.0 with Bearer auth, per-connection allowlists, one-click client config JSON, and live request logging.
+### User-Remappable Keybindings
+Record custom keyboard shortcuts for global navigation, query execution, staged commits, and Safe Mode toggles, or reset individual bindings to defaults.
+
+![Settings - Keybindings](docs/screenshots/settings-keybindings.png)
+
+### Embedded MCP Server (HTTP & `--mcp-stdio`) & Live Agent Request Log
+Expose guarded schema inspection and read-only query tools (`list_connections`, `list_objects`, `describe_object`, `query`, `sample_data`) over HTTP JSON-RPC 2.0 or `--mcp-stdio` with Bearer auth, per-connection allowlists, one-click client config JSON, and live request logging.
 
 ![Settings - MCP Server](docs/screenshots/settings-mcp.png)
 

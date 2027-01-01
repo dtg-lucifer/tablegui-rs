@@ -1,17 +1,20 @@
 use crate::codegen::{self, CodegenLang, SchemaHealthSeverity};
 use crate::db;
+use crate::keybindings;
 use crate::models::{
-    CellValue, ConnectionConfig, DbDriver, DbObject, ForeignKeyInfo, QueryHistoryEntry,
-    QueryResult, TableStructure,
+    CellValue, ConnectionConfig, DbDriver, DbObject, ForeignKeyInfo, KeybindingsConfig,
+    QueryHistoryEntry, QueryResult, SavedTableFilter, TableStructure,
 };
 use crate::sql_intel::{
     self, MongoCompletionProvider, RedisCompletionProvider, SqlCompletionProvider, SqlSchemaCache,
     SqlSyntaxError,
 };
+use crate::ui::cell_viewer::{self, CellViewerTab, RichCellViewerState};
 use crate::ui::components::{
     BadgeTone, btn_danger, btn_icon, btn_outline, btn_primary, card_header, empty_state,
     segmented_bar, segmented_tab, shadcn_badge, status_banner, ui_card,
 };
+use crate::ui::er_diagram::{self, ErDiagramState};
 use crate::ui::theme::{mono_text_size, parse_hex_hsla};
 use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -26,12 +29,14 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
-    uniform_list,
+    App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, Focusable as _, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px, rgb, uniform_list,
 };
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 
@@ -39,13 +44,21 @@ use std::sync::{Arc, RwLock};
 pub enum WorkspaceMode {
     Data,
     Structure,
+    Diagram,
     Sql,
+}
+
+pub enum WorkspaceEvent {
+    SaveFilter(SavedTableFilter),
+    DeleteFilter(String),
 }
 
 #[derive(Clone)]
 pub enum TableRowAction {
     FilterByCell(usize, usize),
     FollowForeignKey(ForeignKeyInfo, CellValue),
+    InspectCellRich(usize, usize),
+    DuplicateRow(usize),
     SetCellNull(usize, usize),
     DeleteRow(usize),
 }
@@ -63,10 +76,11 @@ pub struct LinkedRowEntry {
 pub struct ResultTableDelegate {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<CellValue>>,
+    pub row_ids: Vec<usize>,
     /// Precomputed `(display_text, is_null)` per cell for zero-allocation `render_td`.
     pub display_rows: Vec<Vec<(SharedString, bool)>>,
-    pub null_color: gpui_kit::Hsla,
-    pub primary_color: gpui_kit::Hsla,
+    pub null_color: Hsla,
+    pub primary_color: Hsla,
     pub object_name: String,
     pub read_only: bool,
     pub allow_mutations: bool,
@@ -74,7 +88,36 @@ pub struct ResultTableDelegate {
     pub safe_mode: bool,
     pub masked_cols: Vec<bool>,
     pub fk_by_col_ix: Vec<Option<ForeignKeyInfo>>,
+    pub editing_cell: Option<(usize, usize)>,
+    pub inline_edit_input: Option<Entity<InputState>>,
+    pub staged_edits: HashMap<(usize, usize), Option<String>>,
+    pub staged_inserts: Vec<Vec<Option<String>>>,
+    pub staged_deletes: BTreeSet<usize>,
+    pub active_sorts: Vec<(String, ColumnSort)>,
     pub workspace: Option<WeakEntity<ConnectionWorkspace>>,
+}
+
+fn compare_cell_values(a: &CellValue, b: &CellValue) -> Ordering {
+    match (a, b) {
+        (CellValue::Null, CellValue::Null) => Ordering::Equal,
+        (CellValue::Null, _) => Ordering::Greater,
+        (_, CellValue::Null) => Ordering::Less,
+        (CellValue::Int(x), CellValue::Int(y)) => x.cmp(y),
+        (CellValue::Float(x), CellValue::Float(y)) => {
+            x.partial_cmp(y).unwrap_or(Ordering::Equal)
+        }
+        (CellValue::Int(x), CellValue::Float(y)) => {
+            (*x as f64).partial_cmp(y).unwrap_or(Ordering::Equal)
+        }
+        (CellValue::Float(x), CellValue::Int(y)) => {
+            x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Equal)
+        }
+        (CellValue::Bool(x), CellValue::Bool(y)) => x.cmp(y),
+        _ => a
+            .display()
+            .to_lowercase()
+            .cmp(&b.display().to_lowercase()),
+    }
 }
 
 impl ResultTableDelegate {
@@ -101,6 +144,10 @@ impl ResultTableDelegate {
             .collect()
     }
 
+    pub fn original_row_id(&self, display_row_ix: usize) -> Option<usize> {
+        self.row_ids.get(display_row_ix).copied()
+    }
+
     pub fn set_safe_mode(&mut self, safe_mode: bool) {
         if self.safe_mode == safe_mode {
             return;
@@ -123,8 +170,8 @@ impl ResultTableDelegate {
 
     pub fn from_result(
         res: &QueryResult,
-        null_color: gpui_kit::Hsla,
-        primary_color: gpui_kit::Hsla,
+        null_color: Hsla,
+        primary_color: Hsla,
         object_name: String,
         read_only: bool,
         allow_mutations: bool,
@@ -157,9 +204,11 @@ impl ResultTableDelegate {
             .iter()
             .map(|col| foreign_keys_by_col.get(col.name.as_ref()).cloned())
             .collect();
+        let row_ids = (0..res.rows.len()).collect();
         Self {
             columns,
             rows: res.rows.clone(),
+            row_ids,
             display_rows,
             null_color,
             primary_color,
@@ -170,14 +219,21 @@ impl ResultTableDelegate {
             safe_mode,
             masked_cols,
             fk_by_col_ix,
+            editing_cell: None,
+            inline_edit_input: None,
+            staged_edits: HashMap::new(),
+            staged_inserts: Vec::new(),
+            staged_deletes: BTreeSet::new(),
+            active_sorts: Vec::new(),
             workspace,
         }
     }
 
-    pub fn empty(null_color: gpui_kit::Hsla, primary_color: gpui_kit::Hsla) -> Self {
+    pub fn empty(null_color: Hsla, primary_color: Hsla) -> Self {
         Self {
             columns: Vec::new(),
             rows: Vec::new(),
+            row_ids: Vec::new(),
             display_rows: Vec::new(),
             null_color,
             primary_color,
@@ -188,6 +244,12 @@ impl ResultTableDelegate {
             safe_mode: false,
             masked_cols: Vec::new(),
             fk_by_col_ix: Vec::new(),
+            editing_cell: None,
+            inline_edit_input: None,
+            staged_edits: HashMap::new(),
+            staged_inserts: Vec::new(),
+            staged_deletes: BTreeSet::new(),
+            active_sorts: Vec::new(),
             workspace: None,
         }
     }
@@ -242,7 +304,7 @@ impl TableDelegate for ResultTableDelegate {
     }
 
     fn rows_count(&self, _cx: &App) -> usize {
-        self.rows.len()
+        self.rows.len() + self.staged_inserts.len()
     }
 
     fn column(&self, col_ix: usize, _cx: &App) -> Column {
@@ -253,46 +315,88 @@ impl TableDelegate for ResultTableDelegate {
         &mut self,
         col_ix: usize,
         sort: ColumnSort,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let Some(col) = self.columns.get(col_ix) else {
+            return;
+        };
+        let list = if sort == ColumnSort::Default {
+            Vec::new()
+        } else {
+            vec![(col.key.clone(), sort)]
+        };
+        self.perform_multi_sort(&list, window, cx);
+    }
+
+    fn perform_multi_sort(
+        &mut self,
+        columns: &[(SharedString, ColumnSort)],
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        if let Some(col) = self.columns.get_mut(col_ix) {
-            col.sort = Some(sort);
+        for col in &mut self.columns {
+            col.sort = columns
+                .iter()
+                .find(|(k, _)| k == &col.key)
+                .map(|(_, s)| *s);
         }
-        match sort {
-            ColumnSort::Ascending => {
-                let mut paired: Vec<_> = self
-                    .rows
-                    .drain(..)
-                    .zip(self.display_rows.drain(..))
-                    .collect();
-                paired.sort_by(|a, b| {
-                    let av = a.1.get(col_ix).map(|c| c.0.as_ref()).unwrap_or("");
-                    let bv = b.1.get(col_ix).map(|c| c.0.as_ref()).unwrap_or("");
-                    av.cmp(bv)
-                });
-                for (r, d) in paired {
-                    self.rows.push(r);
-                    self.display_rows.push(d);
+
+        let specs: Vec<(usize, String, ColumnSort)> = columns
+            .iter()
+            .filter(|(_, s)| *s != ColumnSort::Default)
+            .filter_map(|(key, s)| {
+                self.columns
+                    .iter()
+                    .position(|c| &c.key == key)
+                    .map(|ix| (ix, self.columns[ix].name.to_string(), *s))
+            })
+            .collect();
+
+        self.active_sorts = specs
+            .iter()
+            .map(|(_, name, s)| (name.clone(), *s))
+            .collect();
+
+        let mut perm: Vec<usize> = (0..self.rows.len()).collect();
+        if specs.is_empty() {
+            // Restore original fetch order by row_ids
+            perm.sort_by_key(|&i| self.row_ids.get(i).copied().unwrap_or(i));
+        } else {
+            perm.sort_by(|&ia, &ib| {
+                for (col_ix, _, dir) in &specs {
+                    let va = self.rows[ia].get(*col_ix).unwrap_or(&CellValue::Null);
+                    let vb = self.rows[ib].get(*col_ix).unwrap_or(&CellValue::Null);
+                    let ord = compare_cell_values(va, vb);
+                    if ord != Ordering::Equal {
+                        return match dir {
+                            ColumnSort::Ascending => ord,
+                            ColumnSort::Descending => ord.reverse(),
+                            ColumnSort::Default => Ordering::Equal,
+                        };
+                    }
                 }
-            }
-            ColumnSort::Descending => {
-                let mut paired: Vec<_> = self
-                    .rows
-                    .drain(..)
-                    .zip(self.display_rows.drain(..))
-                    .collect();
-                paired.sort_by(|a, b| {
-                    let av = a.1.get(col_ix).map(|c| c.0.as_ref()).unwrap_or("");
-                    let bv = b.1.get(col_ix).map(|c| c.0.as_ref()).unwrap_or("");
-                    bv.cmp(av)
+                Ordering::Equal
+            });
+        }
+
+        let old_rows = std::mem::take(&mut self.rows);
+        let old_disp = std::mem::take(&mut self.display_rows);
+        let old_ids = std::mem::take(&mut self.row_ids);
+        self.rows = perm.iter().map(|&i| old_rows[i].clone()).collect();
+        self.display_rows = perm.iter().map(|&i| old_disp[i].clone()).collect();
+        self.row_ids = perm.iter().map(|&i| old_ids[i]).collect();
+
+        if let Some(ws) = &self.workspace {
+            let sorts_clone = self.active_sorts.clone();
+            if let Some(ent) = ws.upgrade() {
+                cx.defer(move |cx| {
+                    ent.update(cx, |this, cx| {
+                        this.active_sorts = sorts_clone;
+                        cx.notify();
+                    });
                 });
-                for (r, d) in paired {
-                    self.rows.push(r);
-                    self.display_rows.push(d);
-                }
             }
-            ColumnSort::Default => {}
         }
         cx.notify();
     }
@@ -352,6 +456,24 @@ impl TableDelegate for ResultTableDelegate {
             }
         }
 
+        if let Some(ws) = self.workspace.clone() {
+            menu = menu.item(
+                PopupMenuItem::new("Inspect Cell (JSON / Hex / Image / GIS)")
+                    .icon(IconName::Eye)
+                    .on_click(move |_, window, cx| {
+                        if let Some(ent) = ws.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                this.handle_table_action(
+                                    TableRowAction::InspectCellRich(row_ix, col_ix),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }),
+            );
+        }
+
         menu = menu
             .item(
                 PopupMenuItem::new(format!("Copy Cell ({col_name})"))
@@ -393,13 +515,29 @@ impl TableDelegate for ResultTableDelegate {
                     }),
             );
 
-            if self.allow_mutations && !self.read_only {
+            if self.allow_mutations && !self.read_only && row_ix < self.rows.len() {
+                let ws_dup = ws.clone();
                 let ws_null = ws.clone();
                 let ws_del = ws;
                 menu = menu
                     .separator()
                     .item(
-                        PopupMenuItem::new(format!("Set {col_name} = NULL")).on_click(
+                        PopupMenuItem::new("Duplicate Row into Composer")
+                            .icon(IconName::Plus)
+                            .on_click(move |_, window, cx| {
+                                if let Some(ent) = ws_dup.upgrade() {
+                                    ent.update(cx, |this, cx| {
+                                        this.handle_table_action(
+                                            TableRowAction::DuplicateRow(row_ix),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(format!("Stage {col_name} = NULL")).on_click(
                             move |_, window, cx| {
                                 if let Some(ent) = ws_null.upgrade() {
                                     ent.update(cx, |this, cx| {
@@ -414,7 +552,7 @@ impl TableDelegate for ResultTableDelegate {
                         ),
                     )
                     .item(
-                        PopupMenuItem::new("Delete Row")
+                        PopupMenuItem::new("Stage Delete Row")
                             .icon(IconName::Delete)
                             .danger()
                             .on_click(move |_, window, cx| {
@@ -442,24 +580,85 @@ impl TableDelegate for ResultTableDelegate {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let (display, is_null) = self
-            .display_rows
-            .get(row_ix)
-            .and_then(|r| r.get(col_ix))
-            .cloned()
-            .unwrap_or_else(|| (SharedString::from("NULL"), true));
+        if self.editing_cell == Some((row_ix, col_ix)) {
+            if let Some(inp) = &self.inline_edit_input {
+                return div()
+                    .id(("inline-cell-edit", row_ix * 1000 + col_ix))
+                    .w_full()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(Input::new(inp).xsmall())
+                    .into_any_element();
+            }
+        }
 
-        let fk_opt = if !is_null {
+        // Staged newly inserted row from Grid Row Composer
+        if row_ix >= self.rows.len() {
+            let ins_ix = row_ix - self.rows.len();
+            let val_opt = self
+                .staged_inserts
+                .get(ins_ix)
+                .and_then(|r| r.get(col_ix))
+                .cloned()
+                .flatten();
+            let (disp, is_null): (SharedString, bool) = match val_opt {
+                Some(v) => (v.into(), false),
+                None => (SharedString::from("DEFAULT"), true),
+            };
+            let green = Hsla::from(rgb(0x16a34a));
+            return h_flex()
+                .w_full()
+                .px_1p5()
+                .py(px(1.))
+                .rounded(px(3.))
+                .bg(green.opacity(0.18))
+                .border_l_2()
+                .border_color(green)
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(mono_text_size(cx.theme()))
+                .when(is_null, |this| this.text_color(self.null_color).italic())
+                .child(disp)
+                .into_any_element();
+        }
+
+        let orig_id = self.row_ids.get(row_ix).copied().unwrap_or(row_ix);
+        let is_deleted = self.staged_deletes.contains(&orig_id);
+        let staged_edit = self.staged_edits.get(&(orig_id, col_ix));
+
+        let (display, is_null) = match staged_edit {
+            Some(Some(new_val)) => (SharedString::from(new_val.clone()), false),
+            Some(None) => (SharedString::from("NULL"), true),
+            None => self
+                .display_rows
+                .get(row_ix)
+                .and_then(|r| r.get(col_ix))
+                .cloned()
+                .unwrap_or_else(|| (SharedString::from("NULL"), true)),
+        };
+
+        let fk_opt = if !is_null && staged_edit.is_none() {
             self.fk_by_col_ix.get(col_ix).and_then(|f| f.as_ref())
         } else {
             None
         };
+
+        let amber = Hsla::from(rgb(0xf59e0b));
+        let red = Hsla::from(rgb(0xdc2626));
 
         let mut row_el = h_flex()
             .w_full()
             .gap_1p5()
             .items_center()
             .overflow_hidden()
+            .when(is_deleted, |this| {
+                this.px_1().rounded(px(3.)).bg(red.opacity(0.18))
+            })
+            .when(!is_deleted && staged_edit.is_some(), |this| {
+                this.px_1()
+                    .rounded(px(3.))
+                    .bg(amber.opacity(0.22))
+                    .border_1()
+                    .border_color(amber.opacity(0.6))
+            })
             .child(
                 div()
                     .flex_1()
@@ -467,6 +666,7 @@ impl TableDelegate for ResultTableDelegate {
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(mono_text_size(cx.theme()))
                     .when(is_null, |this| this.text_color(self.null_color).italic())
+                    .when(is_deleted, |this| this.text_color(red))
                     .child(display),
             );
 
@@ -509,10 +709,22 @@ impl TableDelegate for ResultTableDelegate {
             );
         }
 
-        row_el
+        row_el.into_any_element()
     }
 
     fn cell_text(&self, row_ix: usize, col_ix: usize, _cx: &App) -> String {
+        if row_ix >= self.rows.len() {
+            return self
+                .staged_inserts
+                .get(row_ix - self.rows.len())
+                .and_then(|r| r.get(col_ix))
+                .and_then(|v| v.clone())
+                .unwrap_or_default();
+        }
+        let orig_id = self.row_ids.get(row_ix).copied().unwrap_or(row_ix);
+        if let Some(staged) = self.staged_edits.get(&(orig_id, col_ix)) {
+            return staged.clone().unwrap_or_else(|| "NULL".to_string());
+        }
         self.rows
             .get(row_ix)
             .and_then(|r| r.get(col_ix))
@@ -525,6 +737,8 @@ pub struct ConnectionWorkspace {
     pub config: ConnectionConfig,
     pub mode: WorkspaceMode,
     pub page_size: usize,
+    pub keybindings: KeybindingsConfig,
+    pub saved_filters: Vec<SavedTableFilter>,
 
     // Objects sidebar (cached filtered view for snappy uniform_list rendering)
     pub objects: Vec<DbObject>,
@@ -542,6 +756,23 @@ pub struct ConnectionWorkspace {
     pub loading_data: bool,
     pub selected_cell: Option<(usize, usize)>,
     pub cell_editor_input: Entity<InputState>,
+
+    // Inline grid editing & staging queue (TablePlus-style)
+    pub inline_edit: Option<(usize, usize)>,
+    pub inline_edit_input: Entity<InputState>,
+    pub staged_edits: HashMap<(usize, usize), Option<String>>,
+    pub staged_inserts: Vec<Vec<Option<String>>>,
+    pub staged_deletes: BTreeSet<usize>,
+    pub show_row_composer: bool,
+    pub row_composer_inputs: Vec<(String, Entity<InputState>)>,
+    pub active_sorts: Vec<(String, ColumnSort)>,
+    pub committing_staged: bool,
+    pub auto_refresh: bool,
+    pub auto_refresh_gen: u64,
+
+    // Rich Cell Viewer modal & ER Diagram state
+    pub cell_viewer: Option<RichCellViewerState>,
+    pub er_diagram: ErDiagramState,
 
     // Foreign Key right sidebar stack
     pub fk_stack: Vec<LinkedRowEntry>,
@@ -569,11 +800,15 @@ pub struct ConnectionWorkspace {
     _subs: Vec<Subscription>,
 }
 
+impl EventEmitter<WorkspaceEvent> for ConnectionWorkspace {}
+
 impl ConnectionWorkspace {
     pub fn new(
         _tab_id: String,
         config: ConnectionConfig,
         page_size: usize,
+        keybindings: KeybindingsConfig,
+        saved_filters: Vec<SavedTableFilter>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -594,11 +829,9 @@ impl ConnectionWorkspace {
         let schema_cache = Arc::new(RwLock::new(SqlSchemaCache::default()));
         let completion_provider: Rc<dyn gpui_kit::component::input::CompletionProvider> =
             match config.driver {
-                DbDriver::Postgres | DbDriver::Sqlite => {
-                    Rc::new(SqlCompletionProvider::new(Arc::clone(&schema_cache)))
-                }
                 DbDriver::Redis => Rc::new(RedisCompletionProvider::new(Arc::clone(&schema_cache))),
                 DbDriver::MongoDb => Rc::new(MongoCompletionProvider::new(Arc::clone(&schema_cache))),
+                _ => Rc::new(SqlCompletionProvider::new(Arc::clone(&schema_cache))),
             };
 
         let lang = if config.driver.is_sql() {
@@ -626,6 +859,7 @@ impl ConnectionWorkspace {
                 cx,
             )
             .cell_selectable(true)
+            .multi_sort(true)
         });
         let sql_table = cx.new(|cx| {
             TableState::new(
@@ -634,6 +868,23 @@ impl ConnectionWorkspace {
                 cx,
             )
             .cell_selectable(true)
+            .multi_sort(true)
+        });
+        let inline_edit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Edit cell value (Enter to stage, Esc to cancel)"));
+
+        let inline_sub = cx.subscribe_in(&inline_edit_input, window, |this, _, ev, window, cx| {
+            match ev {
+                InputEvent::PressEnter { .. } => {
+                    this.commit_inline_edit(window, cx);
+                }
+                InputEvent::Blur => {
+                    if this.inline_edit.is_some() {
+                        this.commit_inline_edit(window, cx);
+                    }
+                }
+                _ => {}
+            }
         });
 
         let filter_sub = cx.subscribe_in(&object_filter_input, window, |this, state, ev, _, cx| {
@@ -652,19 +903,19 @@ impl ConnectionWorkspace {
 
         let data_sub = cx.subscribe_in(&data_table, window, |this, table, ev, window, cx| {
             match ev {
-                TableEvent::SelectCell(r, c) | TableEvent::DoubleClickedCell(r, c) => {
+                TableEvent::SelectCell(r, c) => {
                     this.selected_cell = Some((*r, *c));
-                    let val = table
-                        .read(cx)
-                        .delegate()
-                        .rows
-                        .get(*r)
-                        .and_then(|row| row.get(*c))
-                        .map(|v| v.display())
-                        .unwrap_or_default();
+                    let val = table.read(cx).delegate().cell_text(*r, *c, cx);
                     this.cell_editor_input
                         .update(cx, |s, cx| s.set_value(&val, window, cx));
                     cx.notify();
+                }
+                TableEvent::DoubleClickedCell(r, c) => {
+                    this.selected_cell = Some((*r, *c));
+                    let val = table.read(cx).delegate().cell_text(*r, *c, cx);
+                    this.cell_editor_input
+                        .update(cx, |s, cx| s.set_value(&val, window, cx));
+                    this.begin_inline_edit(*r, *c, window, cx);
                 }
                 TableEvent::RightClickedCell(r, c) => {
                     this.selected_cell = Some((*r, *c));
@@ -692,6 +943,8 @@ impl ConnectionWorkspace {
             config,
             mode: WorkspaceMode::Data,
             page_size: page_size.max(25),
+            keybindings,
+            saved_filters,
             objects: Vec::new(),
             filtered_objects: Vec::new(),
             object_filter_input,
@@ -705,6 +958,19 @@ impl ConnectionWorkspace {
             loading_data: false,
             selected_cell: None,
             cell_editor_input,
+            inline_edit: None,
+            inline_edit_input,
+            staged_edits: HashMap::new(),
+            staged_inserts: Vec::new(),
+            staged_deletes: BTreeSet::new(),
+            show_row_composer: false,
+            row_composer_inputs: Vec::new(),
+            active_sorts: Vec::new(),
+            committing_staged: false,
+            auto_refresh: false,
+            auto_refresh_gen: 0,
+            cell_viewer: None,
+            er_diagram: ErDiagramState::default(),
             fk_stack: Vec::new(),
             fk_loading: false,
             structure: None,
@@ -722,7 +988,7 @@ impl ConnectionWorkspace {
             query_history: Vec::new(),
             show_history: false,
             status_banner: None,
-            _subs: vec![filter_sub, sql_sub, data_sub, sql_tbl_sub],
+            _subs: vec![inline_sub, filter_sub, sql_sub, data_sub, sql_tbl_sub],
         };
         ws.refresh_objects(cx);
         ws
@@ -810,6 +1076,13 @@ impl ConnectionWorkspace {
         self.selected_object = Some(obj);
         self.page = 0;
         self.selected_cell = None;
+        self.inline_edit = None;
+        self.staged_edits.clear();
+        self.staged_inserts.clear();
+        self.staged_deletes.clear();
+        self.active_sorts.clear();
+        self.show_row_composer = false;
+        self.row_composer_inputs.clear();
         self.fk_stack.clear();
         self.load_structure(cx);
         self.load_data(cx);
@@ -820,6 +1093,11 @@ impl ConnectionWorkspace {
             return;
         };
         self.loading_data = true;
+        self.inline_edit = None;
+        self.staged_edits.clear();
+        self.staged_inserts.clear();
+        self.staged_deletes.clear();
+        self.active_sorts.clear();
         let cfg = self.config.clone();
         let where_txt = self.where_input.read(cx).value().trim().to_string();
         let where_opt = (!where_txt.is_empty()).then_some(where_txt);
@@ -967,15 +1245,24 @@ impl ConnectionWorkspace {
         cx: &mut Context<Self>,
     ) {
         let sql = match self.config.driver {
-            DbDriver::Postgres => match &obj.schema {
-                Some(s) if !s.is_empty() => {
+            DbDriver::MySql | DbDriver::MariaDb => match &obj.schema {
+                Some(s) if !s.is_empty() => format!("SELECT * FROM `{s}`.`{}` LIMIT 100;", obj.name),
+                _ => format!("SELECT * FROM `{}` LIMIT 100;", obj.name),
+            },
+            DbDriver::SqlServer => match &obj.schema {
+                Some(s) if !s.is_empty() => format!("SELECT TOP 100 * FROM [{s}].[{}];", obj.name),
+                _ => format!("SELECT TOP 100 * FROM [{}];", obj.name),
+            },
+            DbDriver::Oracle => format!("SELECT * FROM \"{}\" FETCH FIRST 100 ROWS ONLY;", obj.name),
+            DbDriver::MongoDb => format!("db.{}.find({{}})", obj.name),
+            DbDriver::Redis => format!("TYPE \"{}\"", obj.name),
+            DbDriver::DynamoDb => format!("SELECT * FROM \"{}\"", obj.name),
+            _ => match &obj.schema {
+                Some(s) if !s.is_empty() && s != "main" => {
                     format!("SELECT * FROM \"{s}\".\"{}\" LIMIT 100;", obj.name)
                 }
                 _ => format!("SELECT * FROM \"{}\" LIMIT 100;", obj.name),
             },
-            DbDriver::Sqlite => format!("SELECT * FROM \"{}\" LIMIT 100;", obj.name),
-            DbDriver::MongoDb => format!("db.{}.find({{}})", obj.name),
-            DbDriver::Redis => format!("TYPE \"{}\"", obj.name),
         };
         self.mode = WorkspaceMode::Sql;
         self.sql_editor.update(cx, |ed, cx| {
@@ -1175,13 +1462,19 @@ impl ConnectionWorkspace {
             TableRowAction::FollowForeignKey(fk, val) => {
                 self.open_foreign_key_sidebar(fk, val, true, cx);
             }
+            TableRowAction::InspectCellRich(row_ix, col_ix) => {
+                self.open_rich_cell_viewer(row_ix, col_ix, cx);
+            }
+            TableRowAction::DuplicateRow(row_ix) => {
+                self.duplicate_row_into_composer(row_ix, window, cx);
+            }
             TableRowAction::SetCellNull(row_ix, col_ix) => {
                 self.selected_cell = Some((row_ix, col_ix));
-                self.save_selected_cell(true, cx);
+                self.stage_cell_edit(row_ix, col_ix, None, cx);
             }
             TableRowAction::DeleteRow(row_ix) => {
                 self.selected_cell = Some((row_ix, 0));
-                self.delete_selected_row(cx);
+                self.stage_toggle_delete_row(row_ix, cx);
             }
         }
     }
@@ -1419,98 +1712,6 @@ impl ConnectionWorkspace {
         cx.notify();
     }
 
-    fn save_selected_cell(&mut self, set_null: bool, cx: &mut Context<Self>) {
-        let Some((row_ix, col_ix)) = self.selected_cell else {
-            return;
-        };
-        let Some(obj) = self.selected_object.clone() else {
-            return;
-        };
-        let Some(res) = self.data_result.as_ref() else {
-            return;
-        };
-        let Some(target_col) = res.columns.get(col_ix).cloned() else {
-            return;
-        };
-
-        let pk_col = self
-            .structure
-            .as_ref()
-            .and_then(|s| s.columns.iter().find(|c| c.is_primary_key).map(|c| c.name.clone()))
-            .or_else(|| res.columns.first().cloned())
-            .unwrap_or_default();
-        let pk_col_ix = res.columns.iter().position(|c| c == &pk_col).unwrap_or(0);
-        let Some(pk_val) = res.rows.get(row_ix).and_then(|r| r.get(pk_col_ix)).cloned() else {
-            self.status_banner = Some((false, "Cannot identify primary key for row update".into()));
-            cx.notify();
-            return;
-        };
-
-        let new_val = if set_null {
-            None
-        } else {
-            Some(self.cell_editor_input.read(cx).value().to_string())
-        };
-
-        let cfg = self.config.clone();
-        cx.spawn(async move |this, cx| {
-            let update_res = db::update_cell(cfg, obj, pk_col, pk_val, target_col, new_val).await;
-            let _ = this.update(cx, |this, cx| {
-                match update_res {
-                    Ok(()) => {
-                        this.status_banner = Some((true, "Cell updated.".into()));
-                        this.load_data(cx);
-                    }
-                    Err(e) => {
-                        this.status_banner = Some((false, format!("Update failed: {e:#}")));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn delete_selected_row(&mut self, cx: &mut Context<Self>) {
-        let Some((row_ix, _)) = self.selected_cell else {
-            return;
-        };
-        let Some(obj) = self.selected_object.clone() else {
-            return;
-        };
-        let Some(res) = self.data_result.as_ref() else {
-            return;
-        };
-        let pk_col = self
-            .structure
-            .as_ref()
-            .and_then(|s| s.columns.iter().find(|c| c.is_primary_key).map(|c| c.name.clone()))
-            .or_else(|| res.columns.first().cloned())
-            .unwrap_or_default();
-        let pk_col_ix = res.columns.iter().position(|c| c == &pk_col).unwrap_or(0);
-        let Some(pk_val) = res.rows.get(row_ix).and_then(|r| r.get(pk_col_ix)).cloned() else {
-            return;
-        };
-
-        let cfg = self.config.clone();
-        cx.spawn(async move |this, cx| {
-            let del_res = db::delete_row(cfg, obj, pk_col, pk_val).await;
-            let _ = this.update(cx, |this, cx| {
-                match del_res {
-                    Ok(()) => {
-                        this.selected_cell = None;
-                        this.status_banner = Some((true, "Row deleted.".into()));
-                        this.load_data(cx);
-                    }
-                    Err(e) => {
-                        this.status_banner = Some((false, format!("Delete failed: {e:#}")));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
     fn sync_codegen_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(st) = self.structure.as_ref() else {
             return;
@@ -1561,6 +1762,802 @@ impl ConnectionWorkspace {
             });
         })
         .detach();
+    }
+
+    pub fn pending_changes_count(&self) -> usize {
+        self.staged_edits.len() + self.staged_inserts.len() + self.staged_deletes.len()
+    }
+
+    fn sync_staged_to_table(&mut self, cx: &mut Context<Self>) {
+        let inline_edit = self.inline_edit;
+        let inp = self.inline_edit_input.clone();
+        let edits = self.staged_edits.clone();
+        let inserts = self.staged_inserts.clone();
+        let deletes = self.staged_deletes.clone();
+        self.data_table.update(cx, |table, cx| {
+            let d = table.delegate_mut();
+            d.editing_cell = inline_edit;
+            d.inline_edit_input = inline_edit.map(|_| inp);
+            d.staged_edits = edits;
+            d.staged_inserts = inserts;
+            d.staged_deletes = deletes;
+            table.refresh(cx);
+        });
+    }
+
+    pub fn begin_inline_edit(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.read_only || self.config.driver == DbDriver::Redis {
+            return;
+        }
+        let row_count = self.data_table.read(cx).delegate().rows.len();
+        if row_ix >= row_count {
+            return;
+        }
+        let current = self.data_table.read(cx).delegate().cell_text(row_ix, col_ix, cx);
+        let init_val = if current == "NULL" { String::new() } else { current };
+        self.inline_edit = Some((row_ix, col_ix));
+        self.inline_edit_input.update(cx, |inp, cx| {
+            inp.set_value(&init_val, window, cx);
+            inp.focus(window, cx);
+        });
+        self.sync_staged_to_table(cx);
+        cx.notify();
+    }
+
+    pub fn commit_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row_ix, col_ix)) = self.inline_edit.take() else {
+            return;
+        };
+        let new_val = self.inline_edit_input.read(cx).value().to_string();
+        let new_opt = if new_val == "NULL" { None } else { Some(new_val) };
+        self.cell_editor_input.update(cx, |inp, cx| {
+            inp.set_value(new_opt.as_deref().unwrap_or("NULL"), window, cx);
+        });
+        self.stage_cell_edit(row_ix, col_ix, new_opt, cx);
+    }
+
+    pub fn cancel_inline_edit(&mut self, cx: &mut Context<Self>) {
+        if self.inline_edit.take().is_some() {
+            self.sync_staged_to_table(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn stage_cell_edit(
+        &mut self,
+        display_row_ix: usize,
+        col_ix: usize,
+        new_val: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.read_only {
+            return;
+        }
+        let (orig_id, orig_val) = {
+            let tbl = self.data_table.read(cx);
+            let d = tbl.delegate();
+            let orig_id = d.original_row_id(display_row_ix);
+            let orig_val = d
+                .rows
+                .get(display_row_ix)
+                .and_then(|r| r.get(col_ix))
+                .cloned();
+            (orig_id, orig_val)
+        };
+        let Some(orig_id) = orig_id else {
+            self.sync_staged_to_table(cx);
+            return;
+        };
+        let unchanged = match (&orig_val, &new_val) {
+            (Some(CellValue::Null), None) => true,
+            (Some(v), Some(s)) if !v.is_null() && v.display() == *s => true,
+            _ => false,
+        };
+        if unchanged {
+            self.staged_edits.remove(&(orig_id, col_ix));
+        } else {
+            self.staged_edits.insert((orig_id, col_ix), new_val);
+        }
+        self.sync_staged_to_table(cx);
+        cx.notify();
+    }
+
+    pub fn stage_toggle_delete_row(&mut self, display_row_ix: usize, cx: &mut Context<Self>) {
+        if self.config.read_only {
+            return;
+        }
+        let orig_id = self
+            .data_table
+            .read(cx)
+            .delegate()
+            .original_row_id(display_row_ix);
+        if let Some(id) = orig_id {
+            if self.staged_deletes.contains(&id) {
+                self.staged_deletes.remove(&id);
+            } else {
+                self.staged_deletes.insert(id);
+            }
+            self.sync_staged_to_table(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn open_row_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config.read_only {
+            return;
+        }
+        let cols: Vec<(String, String)> = if let Some(st) = &self.structure {
+            if !st.columns.is_empty() {
+                st.columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone()))
+                    .collect()
+            } else if let Some(qr) = &self.data_result {
+                qr.columns
+                    .iter()
+                    .map(|c| (c.clone(), "text".to_string()))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else if let Some(qr) = &self.data_result {
+            qr.columns
+                .iter()
+                .map(|c| (c.clone(), "text".to_string()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if cols.is_empty() {
+            self.status_banner = Some((false, "Select a table first before composing a new row.".into()));
+            cx.notify();
+            return;
+        }
+
+        self.row_composer_inputs = cols
+            .into_iter()
+            .map(|(name, ty)| {
+                let inp = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(format!("{name} ({ty}) — empty=DEFAULT, NULL=null"))
+                });
+                (name, inp)
+            })
+            .collect();
+        self.show_row_composer = true;
+        cx.notify();
+    }
+
+    pub fn stage_composed_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.row_composer_inputs.is_empty() {
+            return;
+        }
+        let data_cols = self
+            .data_result
+            .as_ref()
+            .map(|r| r.columns.clone())
+            .unwrap_or_else(|| {
+                self.row_composer_inputs
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            });
+
+        let mut map: HashMap<String, Option<String>> = HashMap::new();
+        for (col_name, inp) in &self.row_composer_inputs {
+            let v = inp.read(cx).value().to_string();
+            if v.trim().is_empty() {
+                map.insert(col_name.clone(), None);
+            } else {
+                map.insert(col_name.clone(), Some(v));
+            }
+        }
+
+        let ordered_row: Vec<Option<String>> = data_cols
+            .iter()
+            .map(|c| map.get(c).cloned().flatten())
+            .collect();
+        self.staged_inserts.push(ordered_row);
+        for (_, inp) in &self.row_composer_inputs {
+            inp.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.show_row_composer = false;
+        self.sync_staged_to_table(cx);
+        cx.notify();
+    }
+
+    fn pk_col_name(&self) -> Option<String> {
+        let res = self.data_result.as_ref()?;
+        self.structure
+            .as_ref()
+            .and_then(|s| s.columns.iter().find(|c| c.is_primary_key).map(|c| c.name.clone()))
+            .or_else(|| res.columns.first().cloned())
+    }
+
+    fn quote_table_for_sql(&self) -> String {
+        let Some(obj) = &self.selected_object else {
+            return "\"table\"".to_string();
+        };
+        if matches!(self.config.driver, DbDriver::MySql | DbDriver::MariaDb) {
+            match &obj.schema {
+                Some(s) if !s.is_empty() => format!("`{s}`.`{}`", obj.name),
+                _ => format!("`{}`", obj.name),
+            }
+        } else {
+            match &obj.schema {
+                Some(s) if !s.is_empty() && s != "main" => format!("\"{s}\".\"{}\"", obj.name),
+                _ => format!("\"{}\"", obj.name),
+            }
+        }
+    }
+
+    fn quote_col_for_sql(&self, col: &str) -> String {
+        if matches!(self.config.driver, DbDriver::MySql | DbDriver::MariaDb) {
+            format!("`{}`", col.replace('`', "``"))
+        } else {
+            format!("\"{}\"", col.replace('"', "\"\""))
+        }
+    }
+
+    pub fn build_staged_sql_preview(&self) -> Vec<String> {
+        let mut stmts = Vec::new();
+        let Some(res) = &self.data_result else {
+            return stmts;
+        };
+        let tbl = self.quote_table_for_sql();
+        let pk_col = self.pk_col_name().unwrap_or_default();
+        let pk_col_ix = res.columns.iter().position(|c| c == &pk_col).unwrap_or(0);
+
+        // Staged cell updates
+        let mut sorted_edits: Vec<_> = self.staged_edits.iter().collect();
+        sorted_edits.sort_by_key(|((r, c), _)| (*r, *c));
+        for ((orig_row_id, col_ix), val_opt) in sorted_edits {
+            if self.staged_deletes.contains(orig_row_id) {
+                continue;
+            }
+            let Some(row) = res.rows.get(*orig_row_id) else {
+                continue;
+            };
+            let Some(target_col) = res.columns.get(*col_ix) else {
+                continue;
+            };
+            let pk_val = row.get(pk_col_ix).cloned().unwrap_or(CellValue::Null);
+            let val_lit = match val_opt {
+                None => "NULL".to_string(),
+                Some(s) if s.eq_ignore_ascii_case("NULL") => "NULL".to_string(),
+                Some(s) => format!("'{}'", s.replace('\'', "''")),
+            };
+            stmts.push(format!(
+                "UPDATE {tbl} SET {} = {val_lit} WHERE {} = {};",
+                self.quote_col_for_sql(target_col),
+                self.quote_col_for_sql(&pk_col),
+                pk_val.as_sql_literal()
+            ));
+        }
+
+        // Staged new row inserts
+        for row_vals in &self.staged_inserts {
+            let mut cols = Vec::new();
+            let mut vals = Vec::new();
+            for (i, col_name) in res.columns.iter().enumerate() {
+                if let Some(Some(v)) = row_vals.get(i) {
+                    cols.push(self.quote_col_for_sql(col_name));
+                    if v.eq_ignore_ascii_case("NULL") {
+                        vals.push("NULL".to_string());
+                    } else {
+                        vals.push(format!("'{}'", v.replace('\'', "''")));
+                    }
+                }
+            }
+            if cols.is_empty() {
+                stmts.push(format!("INSERT INTO {tbl} DEFAULT VALUES;"));
+            } else {
+                stmts.push(format!(
+                    "INSERT INTO {tbl} ({}) VALUES ({});",
+                    cols.join(", "),
+                    vals.join(", ")
+                ));
+            }
+        }
+
+        // Staged row deletes
+        for orig_row_id in &self.staged_deletes {
+            if let Some(row) = res.rows.get(*orig_row_id) {
+                let pk_val = row.get(pk_col_ix).cloned().unwrap_or(CellValue::Null);
+                stmts.push(format!(
+                    "DELETE FROM {tbl} WHERE {} = {};",
+                    self.quote_col_for_sql(&pk_col),
+                    pk_val.as_sql_literal()
+                ));
+            }
+        }
+
+        stmts
+    }
+
+    pub fn open_staged_sql_preview_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stmts = self.build_staged_sql_preview();
+        let preview_sql = if stmts.is_empty() {
+            "-- No staged edits pending.".to_string()
+        } else if self.config.driver.is_sql() {
+            format!("BEGIN;\n{}\nCOMMIT;", stmts.join("\n"))
+        } else {
+            stmts.join("\n")
+        };
+        let ent = cx.entity();
+        let sql_copy = preview_sql.clone();
+        let mono_font = cx.theme().mono_font_family.clone();
+        let mono_size = mono_text_size(cx.theme());
+
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let ent_commit = ent.clone();
+            let copy_txt = sql_copy.clone();
+            let theme = cx.theme().clone();
+            dialog
+                .title(format!("Staged SQL Preview ({} statement(s))", stmts.len()))
+                .w(px(640.))
+                .child(
+                    div()
+                        .max_h(px(340.))
+                        .overflow_y_scrollbar()
+                        .p_3()
+                        .rounded(px(5.))
+                        .bg(theme.background)
+                        .border_1()
+                        .border_color(theme.border)
+                        .font_family(mono_font.clone())
+                        .text_size(mono_size)
+                        .child(preview_sql.clone()),
+                )
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .child(
+                            btn_outline("copy-staged-sql", "Copy SQL")
+                                .icon(AssetIcon::Copy)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_txt.clone()));
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(btn_outline("close-staged-dlg", "Close").on_click(
+                                    |_, window, cx| window.close_dialog(cx),
+                                ))
+                                .child(btn_primary("commit-staged-dlg", "Commit Changes").on_click(
+                                    move |_, window, cx| {
+                                        ent_commit.update(cx, |this, cx| {
+                                            this.commit_staged_changes(cx);
+                                        });
+                                        window.close_dialog(cx);
+                                    },
+                                )),
+                        ),
+                )
+        });
+    }
+
+    pub fn discard_staged_changes(&mut self, cx: &mut Context<Self>) {
+        self.inline_edit = None;
+        self.staged_edits.clear();
+        self.staged_inserts.clear();
+        self.staged_deletes.clear();
+        self.sync_staged_to_table(cx);
+        self.status_banner = Some((true, "Discarded all staged changes.".into()));
+        cx.notify();
+    }
+
+    pub fn commit_staged_changes(&mut self, cx: &mut Context<Self>) {
+        if self.pending_changes_count() == 0 || self.committing_staged {
+            return;
+        }
+        let Some(obj) = self.selected_object.clone() else {
+            return;
+        };
+        let Some(res) = self.data_result.clone() else {
+            return;
+        };
+        let pk_col = self.pk_col_name().unwrap_or_default();
+        let pk_col_ix = res.columns.iter().position(|c| c == &pk_col).unwrap_or(0);
+
+        let edits: Vec<(String, CellValue, String, Option<String>)> = self
+            .staged_edits
+            .iter()
+            .filter(|((r, _), _)| !self.staged_deletes.contains(r))
+            .filter_map(|((orig_row_id, col_ix), val)| {
+                let row = res.rows.get(*orig_row_id)?;
+                let target_col = res.columns.get(*col_ix)?.clone();
+                let pk_val = row.get(pk_col_ix)?.clone();
+                let clean_val = val.as_ref().and_then(|s| {
+                    if s.eq_ignore_ascii_case("NULL") {
+                        None
+                    } else {
+                        Some(s.clone())
+                    }
+                });
+                Some((pk_col.clone(), pk_val, target_col, clean_val))
+            })
+            .collect();
+
+        let deletes: Vec<(String, CellValue)> = self
+            .staged_deletes
+            .iter()
+            .filter_map(|orig_row_id| {
+                let row = res.rows.get(*orig_row_id)?;
+                let pk_val = row.get(pk_col_ix)?.clone();
+                Some((pk_col.clone(), pk_val))
+            })
+            .collect();
+
+        let insert_sqls: Vec<String> = if self.staged_inserts.is_empty() {
+            Vec::new()
+        } else {
+            let tbl = self.quote_table_for_sql();
+            self.staged_inserts
+                .iter()
+                .map(|row_vals| {
+                    let mut cols = Vec::new();
+                    let mut vals = Vec::new();
+                    for (i, col_name) in res.columns.iter().enumerate() {
+                        if let Some(Some(v)) = row_vals.get(i) {
+                            cols.push(self.quote_col_for_sql(col_name));
+                            if v.eq_ignore_ascii_case("NULL") {
+                                vals.push("NULL".to_string());
+                            } else {
+                                vals.push(format!("'{}'", v.replace('\'', "''")));
+                            }
+                        }
+                    }
+                    if cols.is_empty() {
+                        format!("INSERT INTO {tbl} DEFAULT VALUES;")
+                    } else {
+                        format!(
+                            "INSERT INTO {tbl} ({}) VALUES ({});",
+                            cols.join(", "),
+                            vals.join(", ")
+                        )
+                    }
+                })
+                .collect()
+        };
+
+        let cfg = self.config.clone();
+        self.committing_staged = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let mut applied = 0usize;
+            let mut err_opt: Option<String> = None;
+
+            for (pk_c, pk_v, target_c, new_v) in edits {
+                if let Err(e) = db::update_cell(cfg.clone(), obj.clone(), pk_c, pk_v, target_c, new_v).await {
+                    err_opt = Some(format!("Update failed: {e:#}"));
+                    break;
+                }
+                applied += 1;
+            }
+            if err_opt.is_none() {
+                for ins_sql in insert_sqls {
+                    if let Err(e) = db::execute_query(cfg.clone(), ins_sql, false, None).await {
+                        err_opt = Some(format!("Insert failed: {e:#}"));
+                        break;
+                    }
+                    applied += 1;
+                }
+            }
+            if err_opt.is_none() {
+                for (pk_c, pk_v) in deletes {
+                    if let Err(e) = db::delete_row(cfg.clone(), obj.clone(), pk_c, pk_v).await {
+                        err_opt = Some(format!("Delete failed: {e:#}"));
+                        break;
+                    }
+                    applied += 1;
+                }
+            }
+
+            let _ = this.update(cx, |this, cx| {
+                this.committing_staged = false;
+                if let Some(err) = err_opt {
+                    this.status_banner = Some((false, err));
+                } else {
+                    this.staged_edits.clear();
+                    this.staged_inserts.clear();
+                    this.staged_deletes.clear();
+                    this.status_banner = Some((true, format!("Committed {applied} staged change(s).")));
+                    this.load_data(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_table_sorts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_sorts.clear();
+        self.data_table.update(cx, |table, cx| {
+            table.delegate_mut().perform_multi_sort(&[], window, cx);
+            table.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    pub fn open_save_filter_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur_where = self.where_input.read(cx).value().trim().to_string();
+        let default_name = self
+            .selected_object
+            .as_ref()
+            .map(|o| format!("{} filter", o.name))
+            .unwrap_or_else(|| "Saved filter".to_string());
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Bookmark name (e.g. Active Users)")
+                .default_value(&default_name)
+        });
+        let initial_focus = Cell::new(true);
+        let ent = cx.entity();
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                name_input.read(cx).focus_handle(cx).focus(window, cx);
+            }
+            let inp_ok = name_input.clone();
+            let inp_btn = name_input.clone();
+            let ent_ok = ent.clone();
+            let ent_btn = ent.clone();
+            let w_copy = cur_where.clone();
+            let w_copy2 = cur_where.clone();
+
+            dialog
+                .title("Save Filter Bookmark")
+                .w(px(440.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                            if cur_where.is_empty() {
+                                "Saving current sort order (no WHERE filter)".to_string()
+                            } else {
+                                format!("Filter: {cur_where}")
+                            },
+                        ))
+                        .child(Input::new(&name_input)),
+                )
+                .on_ok(move |_, _, cx| {
+                    let name = inp_ok.read(cx).value().trim().to_string();
+                    if !name.is_empty() {
+                        ent_ok.update(cx, |this, cx| {
+                            this.save_filter_preset(name, w_copy.clone(), cx);
+                        });
+                    }
+                    true
+                })
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(btn_outline("cancel-flt-dlg", "Cancel").on_click(|_, window, cx| {
+                            window.close_dialog(cx);
+                        }))
+                        .child(btn_primary("save-flt-dlg", "Save Bookmark").on_click(
+                            move |_, window, cx| {
+                                let name = inp_btn.read(cx).value().trim().to_string();
+                                if !name.is_empty() {
+                                    ent_btn.update(cx, |this, cx| {
+                                        this.save_filter_preset(name, w_copy2.clone(), cx);
+                                    });
+                                }
+                                window.close_dialog(cx);
+                            },
+                        )),
+                )
+        });
+    }
+
+    fn save_filter_preset(&mut self, name: String, where_clause: String, cx: &mut Context<Self>) {
+        let sort_columns = self
+            .active_sorts
+            .iter()
+            .filter(|(_, s)| *s != ColumnSort::Default)
+            .map(|(col, s)| (col.clone(), *s == ColumnSort::Ascending))
+            .collect();
+        let preset = SavedTableFilter {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.clone(),
+            connection_id: Some(self.config.id.clone()),
+            object_name: self.selected_object.as_ref().map(|o| o.name.clone()),
+            where_clause,
+            sort_columns,
+        };
+        self.saved_filters.push(preset.clone());
+        cx.emit(WorkspaceEvent::SaveFilter(preset));
+        self.status_banner = Some((true, format!("Saved filter bookmark '{name}'.")));
+        cx.notify();
+    }
+
+    pub fn apply_saved_filter(
+        &mut self,
+        filter: SavedTableFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mode = WorkspaceMode::Data;
+        self.page = 0;
+        self.where_input.update(cx, |s, cx| {
+            s.set_value(&filter.where_clause, window, cx);
+        });
+        self.load_data(cx);
+        self.status_banner = Some((true, format!("Applied filter bookmark '{}'.", filter.name)));
+        cx.notify();
+    }
+
+    pub fn open_rich_cell_viewer(&mut self, row_ix: usize, col_ix: usize, cx: &mut Context<Self>) {
+        let (col_name, value) = {
+            let tbl = self.data_table.read(cx);
+            let d = tbl.delegate();
+            let col_name = d
+                .columns
+                .get(col_ix)
+                .map(|c| c.name.to_string())
+                .unwrap_or_else(|| format!("col_{col_ix}"));
+            let value = d
+                .rows
+                .get(row_ix)
+                .and_then(|r| r.get(col_ix))
+                .cloned()
+                .unwrap_or(CellValue::Null);
+            (col_name, value)
+        };
+        self.cell_viewer = Some(RichCellViewerState::new(col_name, row_ix, value));
+        cx.notify();
+    }
+
+    pub fn load_er_diagram(&mut self, cx: &mut Context<Self>) {
+        let table_objs: Vec<DbObject> = self
+            .objects
+            .iter()
+            .filter(|o| o.kind == "table" || o.kind == "collection")
+            .take(40)
+            .cloned()
+            .collect();
+        if table_objs.is_empty() {
+            self.er_diagram = ErDiagramState::default();
+            cx.notify();
+            return;
+        }
+        self.er_diagram.loading = true;
+        self.er_diagram.error = None;
+        let cfg = self.config.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let mut structures = Vec::with_capacity(table_objs.len());
+            for obj in table_objs {
+                if let Ok(st) = db::describe_object(cfg.clone(), obj).await {
+                    structures.push(st);
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.er_diagram = ErDiagramState::build_from_structures(structures);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn duplicate_row_into_composer(
+        &mut self,
+        row_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_row_composer(window, cx);
+        let row_vals = self
+            .data_table
+            .read(cx)
+            .delegate()
+            .rows
+            .get(row_ix)
+            .cloned();
+        let Some(vals) = row_vals else {
+            return;
+        };
+        let pk_col = self.pk_col_name();
+        for (i, (col_name, inp)) in self.row_composer_inputs.iter().enumerate() {
+            let is_pk = pk_col.as_deref() == Some(col_name.as_str());
+            let txt = if is_pk {
+                String::new()
+            } else {
+                vals.get(i)
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.display())
+                    .unwrap_or_default()
+            };
+            inp.update(cx, |s, cx| s.set_value(&txt, window, cx));
+        }
+        self.status_banner = Some((
+            true,
+            "Duplicated row into Grid Row Composer (primary key cleared).".into(),
+        ));
+        cx.notify();
+    }
+
+    pub fn toggle_auto_refresh(&mut self, cx: &mut Context<Self>) {
+        self.auto_refresh = !self.auto_refresh;
+        self.auto_refresh_gen = self.auto_refresh_gen.wrapping_add(1);
+        let epoch = self.auto_refresh_gen;
+        if self.auto_refresh {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(5))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |this, cx| {
+                            if !this.auto_refresh || this.auto_refresh_gen != epoch {
+                                return false;
+                            }
+                            if this.mode == WorkspaceMode::Data
+                                && this.inline_edit.is_none()
+                                && this.pending_changes_count() == 0
+                            {
+                                this.load_data(cx);
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+            self.status_banner = Some((true, "Live 5s auto-refresh enabled.".into()));
+        } else {
+            self.status_banner = Some((true, "Live auto-refresh paused.".into()));
+        }
+        cx.notify();
+    }
+
+    fn sql_snippets_for_context(&self) -> Vec<(&'static str, String)> {
+        let tbl = self.quote_table_for_sql();
+        let first_col = self
+            .structure
+            .as_ref()
+            .and_then(|s| s.columns.first().map(|c| c.name.as_str()))
+            .unwrap_or("id");
+        let second_col = self
+            .structure
+            .as_ref()
+            .and_then(|s| s.columns.get(1).map(|c| c.name.as_str()))
+            .unwrap_or(first_col);
+        let q1 = self.quote_col_for_sql(first_col);
+        let q2 = self.quote_col_for_sql(second_col);
+        vec![
+            ("SELECT * LIMIT 100", format!("SELECT * FROM {tbl} LIMIT 100;")),
+            ("Row Count", format!("SELECT COUNT(*) AS total_rows FROM {tbl};")),
+            (
+                "Group & Count Top 20",
+                format!("SELECT {q2}, COUNT(*) AS cnt\nFROM {tbl}\nGROUP BY {q2}\nORDER BY cnt DESC\nLIMIT 20;"),
+            ),
+            (
+                "Find Duplicates",
+                format!("SELECT {q2}, COUNT(*) AS dup_count\nFROM {tbl}\nGROUP BY {q2}\nHAVING COUNT(*) > 1;"),
+            ),
+            (
+                "NULL Value Audit",
+                format!("SELECT COUNT(*) AS null_count\nFROM {tbl}\nWHERE {q1} IS NULL;"),
+            ),
+        ]
     }
 }
 
@@ -1838,6 +2835,20 @@ impl Render for ConnectionWorkspace {
                     )
                     .child(
                         segmented_tab(
+                            "mode-diagram",
+                            "ER Diagram",
+                            self.mode == WorkspaceMode::Diagram,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mode = WorkspaceMode::Diagram;
+                            if this.er_diagram.structures.is_empty() && !this.er_diagram.loading {
+                                this.load_er_diagram(cx);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        segmented_tab(
                             "mode-sql",
                             if self.config.driver.is_sql() {
                                 "SQL"
@@ -1854,6 +2865,8 @@ impl Render for ConnectionWorkspace {
             )
             .when(self.mode == WorkspaceMode::Data, |this| {
                 let row_count = self.data_result.as_ref().map(|r| r.rows.len()).unwrap_or(0);
+                let ent_bkm = self_entity.clone();
+                let filters_for_menu = self.saved_filters.clone();
                 this.child(div().flex_1().child(Input::new(&self.where_input)))
                     .child(
                         btn_outline("apply-where-btn", "Filter").on_click(cx.listener(
@@ -1863,6 +2876,78 @@ impl Render for ConnectionWorkspace {
                             },
                         )),
                     )
+                    .child(
+                        btn_outline("save-filter-btn", "Save Filter")
+                            .sm()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_save_filter_dialog(window, cx);
+                            })),
+                    )
+                    .child(
+                        btn_outline(
+                            "filter-bookmarks-btn",
+                            format!("Bookmarks ({})", filters_for_menu.len()),
+                        )
+                        .sm()
+                        .dropdown_menu(move |mut menu, window, cx| {
+                            if filters_for_menu.is_empty() {
+                                return menu.item(
+                                    PopupMenuItem::new("No saved filters yet").disabled(true),
+                                );
+                            }
+                            for flt in &filters_for_menu {
+                                let flt_apply = flt.clone();
+                                let ent_apply = ent_bkm.clone();
+                                let label = if let Some(tbl) = &flt.object_name {
+                                    format!("{} ({tbl})", flt.name)
+                                } else {
+                                    flt.name.clone()
+                                };
+                                menu = menu.item(PopupMenuItem::new(label).on_click(
+                                    move |_, window, cx| {
+                                        ent_apply.update(cx, |this, cx| {
+                                            this.apply_saved_filter(flt_apply.clone(), window, cx);
+                                        });
+                                    },
+                                ));
+                            }
+                            let filters_del = filters_for_menu.clone();
+                            let ent_del_sub = ent_bkm.clone();
+                            menu.separator().submenu("Delete Bookmark", window, cx, move |mut sub, _, _| {
+                                for flt in &filters_del {
+                                    let fid = flt.id.clone();
+                                    let fname = flt.name.clone();
+                                    let ent = ent_del_sub.clone();
+                                    sub = sub.item(
+                                        PopupMenuItem::new(format!("Delete '{fname}'"))
+                                            .danger()
+                                            .on_click(move |_, _, cx| {
+                                                ent.update(cx, |this, cx| {
+                                                    this.saved_filters.retain(|f| f.id != fid);
+                                                    cx.emit(WorkspaceEvent::DeleteFilter(fid.clone()));
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                sub
+                            })
+                        }),
+                    )
+                    .when(!self.config.read_only && self.config.driver != DbDriver::Redis, |b| {
+                        b.child(
+                            btn_outline("add-row-composer-btn", "+ Row")
+                                .sm()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.show_row_composer {
+                                        this.show_row_composer = false;
+                                        cx.notify();
+                                    } else {
+                                        this.open_row_composer(window, cx);
+                                    }
+                                })),
+                        )
+                    })
                     .child(
                         btn_icon("prev-page-btn", AssetIcon::ChevronLeft)
                             .disabled(self.page == 0)
@@ -1886,15 +2971,6 @@ impl Render for ConnectionWorkspace {
                                 this.load_data(cx);
                             })),
                     )
-                    .when(self.selected_cell.is_some() && !self.config.read_only, |b| {
-                        b.child(
-                            btn_danger("delete-row-btn", "Delete Row").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.delete_selected_row(cx);
-                                },
-                            )),
-                        )
-                    })
                     .when(row_count > 0, |b| {
                         let ent_exp = self_entity.clone();
                         b.child(
@@ -1943,6 +3019,16 @@ impl Render for ConnectionWorkspace {
                         })),
                     )
                     .child(
+                        btn_outline(
+                            "auto-refresh-data-btn",
+                            if self.auto_refresh { "Live 5s: ON" } else { "Live 5s" },
+                        )
+                        .sm()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_auto_refresh(cx);
+                        })),
+                    )
+                    .child(
                         btn_icon("refresh-data-btn", AssetIcon::RefreshCw).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.load_data(cx);
@@ -1956,13 +3042,14 @@ impl Render for ConnectionWorkspace {
                     .sql_result
                     .as_ref()
                     .is_some_and(|r| !r.columns.is_empty());
+                let run_kb = keybindings::format_shortcut_display(&self.keybindings.run_query);
                 this.child(
                     btn_primary(
                         "run-sql-btn",
                         if self.running_sql {
-                            "Running..."
+                            "Running...".to_string()
                         } else {
-                            "Run (Ctrl+Enter)"
+                            format!("Run ({run_kb})")
                         },
                     )
                     .icon(AssetIcon::Play)
@@ -1972,6 +3059,8 @@ impl Render for ConnectionWorkspace {
                     })),
                 )
                 .when(self.config.driver.is_sql(), |b| {
+                    let snippets = self.sql_snippets_for_context();
+                    let ent_snip = self_entity.clone();
                     b.child(btn_outline("explain-sql-btn", "Explain").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.run_explain_query(cx);
@@ -1985,6 +3074,26 @@ impl Render for ConnectionWorkspace {
                                 .update(cx, |ed, cx| ed.set_value(&formatted, window, cx));
                         },
                     )))
+                    .child(
+                        btn_outline("snippets-sql-btn", "Snippets").dropdown_menu(
+                            move |mut menu, _, _| {
+                                for (label, sql) in &snippets {
+                                    let sql_c = sql.clone();
+                                    let ent = ent_snip.clone();
+                                    menu = menu.item(PopupMenuItem::new(*label).on_click(
+                                        move |_, window, cx| {
+                                            ent.update(cx, |this, cx| {
+                                                this.sql_editor.update(cx, |ed, cx| {
+                                                    ed.set_value(&sql_c, window, cx);
+                                                });
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu
+                            },
+                        ),
+                    )
                 })
                 .when(has_sql_rows, |b| {
                     let ent_exp = self_entity.clone();
@@ -2257,98 +3366,337 @@ impl Render for ConnectionWorkspace {
         let ent_sql_menu = self_entity.clone();
 
         let main_body = match self.mode {
-            WorkspaceMode::Data => h_flex()
-                .flex_1()
-                .size_full()
-                .overflow_hidden()
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .h_full()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .flex_1()
-                                .w_full()
-                                .overflow_hidden()
-                                .child(DataTable::new(&self.data_table).stripe(true).small()),
-                        )
-                        .when_some(self.selected_cell, |this, (r, c)| {
-                            let col_name = self
-                                .data_result
-                                .as_ref()
-                                .and_then(|res| res.columns.get(c))
-                                .cloned()
-                                .unwrap_or_else(|| format!("col {c}"));
-                            let fk_opt = self.fk_map().get(&col_name).cloned();
-                            let cell_val = self
-                                .data_result
-                                .as_ref()
-                                .and_then(|res| res.rows.get(r))
-                                .and_then(|row| row.get(c))
-                                .cloned()
-                                .unwrap_or(CellValue::Null);
+            WorkspaceMode::Data => {
+                let pending_count = self.pending_changes_count();
+                let commit_kb = keybindings::format_shortcut_display(&self.keybindings.commit_edits);
+                let active_sorts = self.active_sorts.clone();
 
-                            this.child(
-                                h_flex()
-                                    .px_4()
-                                    .py_2p5()
-                                    .gap_3()
-                                    .items_center()
-                                    .border_t_1()
-                                    .border_color(theme.border)
-                                    .bg(theme.sidebar)
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child(format!("R{}: {col_name}", r + 1)),
-                                    )
-                                    .when_some(fk_opt, |b, fk| {
-                                        let v = cell_val.clone();
-                                        if v.is_null() {
-                                            b
-                                        } else {
-                                            b.child(
-                                                btn_outline(
-                                                    "inspect-fk-cell-btn",
-                                                    format!("→ {}", fk.target_table),
-                                                )
-                                                .sm()
-                                                .icon(AssetIcon::ExternalLink)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_foreign_key_sidebar(
-                                                        fk.clone(),
-                                                        v.clone(),
-                                                        true,
-                                                        cx,
-                                                    );
-                                                })),
-                                            )
-                                        }
+                h_flex()
+                    .flex_1()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .when(!active_sorts.is_empty(), |this| {
+                                let sort_label = active_sorts
+                                    .iter()
+                                    .map(|(col, dir)| {
+                                        let arrow = match dir {
+                                            ColumnSort::Ascending => "↑",
+                                            ColumnSort::Descending => "↓",
+                                            ColumnSort::Default => "",
+                                        };
+                                        format!("{col} {arrow}")
                                     })
-                                    .child(div().flex_1().child(Input::new(&self.cell_editor_input)))
-                                    .when(!self.config.read_only, |b| {
-                                        b.child(
-                                            btn_primary("save-cell-btn", "Update Cell").on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.save_selected_cell(false, cx);
-                                                }),
-                                            ),
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                this.child(
+                                    h_flex()
+                                        .px_4()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(theme.sidebar)
+                                        .border_b_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(shadcn_badge(
+                                                    format!("Multi-Sort: {sort_label}"),
+                                                    BadgeTone::Custom(theme.primary),
+                                                    cx,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Shift+Click headers to add/toggle sort columns"),
+                                                ),
                                         )
                                         .child(
-                                            btn_outline("null-cell-btn", "Set NULL").on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.save_selected_cell(true, cx);
-                                                }),
-                                            ),
+                                            btn_outline("clear-multi-sort-btn", "Clear Sort")
+                                                .xs()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.clear_table_sorts(window, cx);
+                                                })),
+                                        ),
+                                )
+                            })
+                            .when(pending_count > 0, |this| {
+                                this.child(
+                                    h_flex()
+                                        .px_4()
+                                        .py_1p5()
+                                        .gap_2p5()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(Hsla::from(rgb(0xf59e0b)).opacity(0.14))
+                                        .border_b_1()
+                                        .border_color(Hsla::from(rgb(0xf59e0b)).opacity(0.45))
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(shadcn_badge(
+                                                    format!("{pending_count} Staged Change(s)"),
+                                                    BadgeTone::Warning,
+                                                    cx,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child(format!(
+                                                            "{} edit(s) · {} new row(s) · {} delete(s)",
+                                                            self.staged_edits.len(),
+                                                            self.staged_inserts.len(),
+                                                            self.staged_deletes.len()
+                                                        )),
+                                                ),
                                         )
-                                    }),
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .child(
+                                                    btn_outline("preview-staged-sql-btn", "Preview SQL")
+                                                        .xs()
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.open_staged_sql_preview_dialog(window, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    btn_danger("discard-staged-btn", "Discard")
+                                                        .xs()
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.discard_staged_changes(cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    btn_primary(
+                                                        "commit-staged-btn",
+                                                        if self.committing_staged {
+                                                            "Committing...".to_string()
+                                                        } else {
+                                                            format!("Commit ({commit_kb})")
+                                                        },
+                                                    )
+                                                    .xs()
+                                                    .disabled(self.committing_staged)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.commit_staged_changes(cx);
+                                                    })),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .when(self.show_row_composer && !self.row_composer_inputs.is_empty(), |this| {
+                                this.child(
+                                    v_flex()
+                                        .p_3()
+                                        .gap_2()
+                                        .bg(theme.sidebar)
+                                        .border_b_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .child("Grid Row Composer — New Row"),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .child(
+                                                            btn_outline("cancel-row-comp-btn", "Cancel")
+                                                                .xs()
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.show_row_composer = false;
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            btn_primary("stage-row-comp-btn", "Stage New Row")
+                                                                .xs()
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    this.stage_composed_row(window, cx);
+                                                                })),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .overflow_x_scrollbar()
+                                                .children(self.row_composer_inputs.iter().map(|(col_name, inp)| {
+                                                    v_flex()
+                                                        .w(px(170.))
+                                                        .flex_shrink_0()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .truncate()
+                                                                .child(col_name.clone()),
+                                                        )
+                                                        .child(Input::new(inp).small())
+                                                })),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .child(DataTable::new(&self.data_table).stripe(true).small()),
                             )
-                        }),
+                            .when_some(self.selected_cell, |this, (r, c)| {
+                                let col_name = self
+                                    .data_result
+                                    .as_ref()
+                                    .and_then(|res| res.columns.get(c))
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("col {c}"));
+                                let fk_opt = self.fk_map().get(&col_name).cloned();
+                                let cell_val = self
+                                    .data_result
+                                    .as_ref()
+                                    .and_then(|res| res.rows.get(r))
+                                    .and_then(|row| row.get(c))
+                                    .cloned()
+                                    .unwrap_or(CellValue::Null);
+
+                                this.child(
+                                    h_flex()
+                                        .px_4()
+                                        .py_2p5()
+                                        .gap_2p5()
+                                        .items_center()
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.sidebar)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child(format!("R{}: {col_name}", r + 1)),
+                                        )
+                                        .child(
+                                            btn_outline("rich-inspect-cell-btn", "Inspect")
+                                                .sm()
+                                                .icon(AssetIcon::Eye)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_rich_cell_viewer(r, c, cx);
+                                                })),
+                                        )
+                                        .when_some(fk_opt, |b, fk| {
+                                            let v = cell_val.clone();
+                                            if v.is_null() {
+                                                b
+                                            } else {
+                                                b.child(
+                                                    btn_outline(
+                                                        "inspect-fk-cell-btn",
+                                                        format!("→ {}", fk.target_table),
+                                                    )
+                                                    .sm()
+                                                    .icon(AssetIcon::ExternalLink)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_foreign_key_sidebar(
+                                                            fk.clone(),
+                                                            v.clone(),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    })),
+                                                )
+                                            }
+                                        })
+                                        .child(div().flex_1().child(Input::new(&self.cell_editor_input)))
+                                        .when(!self.config.read_only, |b| {
+                                            b.child(
+                                                btn_primary("stage-cell-btn", "Stage Edit")
+                                                    .sm()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let val = this
+                                                            .cell_editor_input
+                                                            .read(cx)
+                                                            .value()
+                                                            .to_string();
+                                                        let val_opt = if val == "NULL" {
+                                                            None
+                                                        } else {
+                                                            Some(val)
+                                                        };
+                                                        this.stage_cell_edit(r, c, val_opt, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                btn_outline("stage-null-cell-btn", "Stage NULL")
+                                                    .sm()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.stage_cell_edit(r, c, None, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                btn_danger("stage-del-row-btn", "Stage Del Row")
+                                                    .sm()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.stage_toggle_delete_row(r, cx);
+                                                    })),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+                    .when_some(fk_sidebar, |this, panel| this.child(panel))
+                    .into_any_element()
+            }
+
+            WorkspaceMode::Diagram => {
+                let ent_er1 = self_entity.clone();
+                let ent_er2 = self_entity.clone();
+                let ent_er3 = self_entity.clone();
+                let ent_er4 = self_entity.clone();
+                er_diagram::render_er_diagram(
+                    &self.er_diagram,
+                    move |_, cx| {
+                        ent_er1.update(cx, |this, cx| this.load_er_diagram(cx));
+                    },
+                    move |sel, cx| {
+                        ent_er2.update(cx, |this, cx| {
+                            this.er_diagram.selected_table = sel;
+                            cx.notify();
+                        });
+                    },
+                    move |tbl, _, cx| {
+                        ent_er3.update(cx, |this, cx| {
+                            if let Some(obj) = this.objects.iter().find(|o| o.name == tbl).cloned() {
+                                this.mode = WorkspaceMode::Data;
+                                this.select_object(obj, cx);
+                            }
+                        });
+                    },
+                    move |z, cx| {
+                        ent_er4.update(cx, |this, cx| {
+                            this.er_diagram.zoom = z;
+                            cx.notify();
+                        });
+                    },
+                    cx,
                 )
-                .when_some(fk_sidebar, |this, panel| this.child(panel))
-                .into_any_element(),
+            }
 
             WorkspaceMode::Structure => {
                 let content = match &self.structure {
@@ -2819,44 +4167,86 @@ impl Render for ConnectionWorkspace {
                 .into_any_element(),
         };
 
-        h_flex()
+        let viewer_overlay = self.cell_viewer.as_ref().map(|viewer| {
+            let e_close = self_entity.clone();
+            let e_tab = self_entity.clone();
+            let e_json = self_entity.clone();
+            cell_viewer::render_rich_cell_viewer(
+                viewer,
+                move |_, cx| {
+                    e_close.update(cx, |this, cx| {
+                        this.cell_viewer = None;
+                        cx.notify();
+                    });
+                },
+                move |tab: CellViewerTab, cx| {
+                    e_tab.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.cell_viewer {
+                            v.active_tab = tab;
+                        }
+                        cx.notify();
+                    });
+                },
+                move |path: String, cx| {
+                    e_json.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.cell_viewer {
+                            if v.collapsed_json_paths.contains(&path) {
+                                v.collapsed_json_paths.remove(&path);
+                            } else {
+                                v.collapsed_json_paths.insert(path);
+                            }
+                        }
+                        cx.notify();
+                    });
+                },
+                cx,
+            )
+        });
+
+        div()
             .size_full()
+            .relative()
             .child(
-                v_flex()
-                    .w(px(265.))
-                    .h_full()
-                    .bg(theme.sidebar)
-                    .border_r_1()
-                    .border_color(theme.sidebar_border)
+                h_flex()
+                    .size_full()
                     .child(
-                        h_flex()
-                            .p_3()
-                            .gap_2()
-                            .items_center()
-                            .border_b_1()
+                        v_flex()
+                            .w(px(265.))
+                            .h_full()
+                            .bg(theme.sidebar)
+                            .border_r_1()
                             .border_color(theme.sidebar_border)
-                            .child(div().flex_1().child(Input::new(&self.object_filter_input)))
                             .child(
-                                btn_icon("refresh-objs", AssetIcon::RefreshCw).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.refresh_objects(cx);
-                                    }),
-                                ),
-                            ),
+                                h_flex()
+                                    .p_3()
+                                    .gap_2()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(theme.sidebar_border)
+                                    .child(div().flex_1().child(Input::new(&self.object_filter_input)))
+                                    .child(
+                                        btn_icon("refresh-objs", AssetIcon::RefreshCw).on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.refresh_objects(cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(div().flex_1().overflow_hidden().child(object_list)),
                     )
-                    .child(div().flex_1().overflow_hidden().child(object_list)),
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(toolbar)
+                            .when_some(self.status_banner.clone(), |this, (ok, msg)| {
+                                this.child(div().px_3().py_1p5().child(status_banner(ok, msg, cx)))
+                            })
+                            .child(main_body),
+                    ),
             )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(toolbar)
-                    .when_some(self.status_banner.clone(), |this, (ok, msg)| {
-                        this.child(div().px_3().py_1p5().child(status_banner(ok, msg, cx)))
-                    })
-                    .child(main_body),
-            )
+            .when_some(viewer_overlay, |this, overlay| this.child(overlay))
             .into_any_element()
     }
 }

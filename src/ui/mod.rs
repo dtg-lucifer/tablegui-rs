@@ -1,6 +1,9 @@
 pub mod app;
+pub mod backup_view;
+pub mod cell_viewer;
 pub mod components;
 pub mod connection_manager;
+pub mod er_diagram;
 pub mod first_launch;
 pub mod mcp_view;
 pub mod migration_view;

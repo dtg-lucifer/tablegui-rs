@@ -7,7 +7,10 @@ use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
     Range as LspRange, TextEdit,
 };
-use sqlparser::dialect::{GenericDialect, PostgreSqlDialect, SQLiteDialect};
+use sqlparser::dialect::{
+    BigQueryDialect, ClickHouseDialect, DuckDbDialect, GenericDialect, MsSqlDialect, MySqlDialect,
+    PostgreSqlDialect, SQLiteDialect, SnowflakeDialect,
+};
 use sqlparser::parser::{Parser, ParserError};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -87,8 +90,16 @@ pub fn validate_sql(sql: &str, driver: DbDriver) -> Vec<SqlSyntaxError> {
     }
 
     let res = match driver {
-        DbDriver::Postgres => Parser::parse_sql(&PostgreSqlDialect {}, sql),
+        DbDriver::Postgres | DbDriver::CockroachDb => {
+            Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        }
         DbDriver::Sqlite => Parser::parse_sql(&SQLiteDialect {}, sql),
+        DbDriver::MySql | DbDriver::MariaDb => Parser::parse_sql(&MySqlDialect {}, sql),
+        DbDriver::ClickHouse => Parser::parse_sql(&ClickHouseDialect {}, sql),
+        DbDriver::DuckDb => Parser::parse_sql(&DuckDbDialect {}, sql),
+        DbDriver::SqlServer => Parser::parse_sql(&MsSqlDialect {}, sql),
+        DbDriver::BigQuery => Parser::parse_sql(&BigQueryDialect {}, sql),
+        DbDriver::Snowflake => Parser::parse_sql(&SnowflakeDialect {}, sql),
         _ => Parser::parse_sql(&GenericDialect {}, sql),
     };
 

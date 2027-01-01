@@ -146,6 +146,26 @@ impl McpView {
             .unwrap_or_default()
         }
     }
+
+    fn stdio_config_json(&self) -> String {
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "rstablegui".to_string());
+        let mut args = vec!["--mcp-stdio"];
+        if self.settings.read_only {
+            args.push("--read-only");
+        }
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "rstablegui": {
+                    "command": exe,
+                    "args": args
+                }
+            }
+        }))
+        .unwrap_or_default()
+    }
 }
 
 impl Render for McpView {
@@ -153,31 +173,41 @@ impl Render for McpView {
         let theme = cx.theme().clone();
         let logs = self.shared.get_logs();
         let config_json = self.client_config_json();
+        let stdio_json = self.stdio_config_json();
 
         v_flex()
+            .w_full()
             .max_w(px(760.))
+            .min_w_0()
             .gap_6()
             .child(
                 h_flex()
+                    .w_full()
+                    .gap_4()
+                    .flex_wrap()
                     .justify_between()
-                    .items_center()
-                    .child(section_heading(
-                        "MCP Server",
-                        "Expose schema inspection and guarded query tools to AI agents over HTTP JSON-RPC 2.0.",
-                        cx,
-                    ))
-                    .child(if self.server_running {
-                        shadcn_badge(
-                            format!(
-                                "Listening · http://{}:{}/mcp",
-                                self.settings.host, self.settings.port
-                            ),
-                            BadgeTone::Success,
+                    .items_start()
+                    .child(
+                        div().flex_1().min_w_0().child(section_heading(
+                            "MCP Server",
+                            "Expose schema inspection and guarded query tools to AI agents over HTTP JSON-RPC 2.0 or --mcp-stdio.",
                             cx,
-                        )
-                    } else {
-                        shadcn_badge("Stopped", BadgeTone::Neutral, cx)
-                    }),
+                        )),
+                    )
+                    .child(
+                        div().flex_shrink_0().child(if self.server_running {
+                            shadcn_badge(
+                                format!(
+                                    "Listening · http://{}:{}/mcp",
+                                    self.settings.host, self.settings.port
+                                ),
+                                BadgeTone::Success,
+                                cx,
+                            )
+                        } else {
+                            shadcn_badge("Stopped", BadgeTone::Neutral, cx)
+                        }),
+                    ),
             )
             .child(
                 ui_card(cx)
@@ -212,8 +242,10 @@ impl Render for McpView {
                             .child(div().h(px(1.)).bg(theme.border))
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .gap_4()
-                                    .child(div().flex_1().child(form_field(
+                                    .child(div().flex_1().min_w_0().child(form_field(
                                         "Bind Host",
                                         Input::new(&self.host_input),
                                         None,
@@ -234,6 +266,8 @@ impl Render for McpView {
                             )
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .gap_3()
                                     .items_end()
                                     .child(
@@ -245,7 +279,7 @@ impl Render for McpView {
                                                 this.apply(cx);
                                             })),
                                     )
-                                    .child(div().flex_1().child(Input::new(&self.token_input)))
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.token_input)))
                                     .child(
                                         btn_outline("regen-mcp-token", "Regenerate").on_click(
                                             cx.listener(|this, _, window, cx| {
@@ -333,8 +367,12 @@ impl Render for McpView {
                         v_flex()
                             .p_6()
                             .gap_3()
+                            .min_w_0()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_x_scrollbar()
                                     .p_3()
                                     .rounded_md()
                                     .bg(theme.background)
@@ -343,6 +381,47 @@ impl Render for McpView {
                                     .font_family(theme.mono_font_family.clone())
                                     .text_size(mono_text_size(&theme))
                                     .child(config_json),
+                            )
+                            .child(
+                                h_flex()
+                                    .pt_2()
+                                    .gap_3()
+                                    .flex_wrap()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Stdio Transport Mode (`--mcp-stdio`)"),
+                                    )
+                                    .child(
+                                        btn_outline("copy-mcp-stdio-json", "Copy Stdio JSON")
+                                            .xs()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let txt = this.stdio_config_json();
+                                                cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                                this.status_msg = Some(
+                                                    "Copied --mcp-stdio client config JSON to clipboard."
+                                                        .into(),
+                                                );
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_x_scrollbar()
+                                    .p_3()
+                                    .rounded_md()
+                                    .bg(theme.background)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(mono_text_size(&theme))
+                                    .child(stdio_json),
                             )
                             .when_some(self.status_msg.clone(), |this, m| {
                                 this.child(status_banner(true, m, cx))
@@ -360,27 +439,32 @@ impl Render for McpView {
                     .child(
                         v_flex()
                             .p_4()
+                            .min_w_0()
                             .max_h(px(180.))
                             .overflow_y_scrollbar()
                             .gap_1()
                             .children(logs.into_iter().rev().map(|entry| {
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .gap_2()
                                     .text_size(mono_text_size(&theme))
                                     .font_family(theme.mono_font_family.clone())
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_color(theme.muted_foreground)
                                             .child(entry.timestamp.format("%H:%M:%S").to_string()),
                                     )
-                                    .child(div().text_color(theme.primary).child(entry.method))
-                                    .when_some(entry.tool, |this, t| this.child(t))
+                                    .child(div().flex_shrink_0().text_color(theme.primary).child(entry.method))
+                                    .when_some(entry.tool, |this, t| this.child(div().flex_shrink_0().child(t)))
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_color(theme.muted_foreground)
                                             .child(entry.status),
                                     )
-                                    .child(div().flex_1().truncate().child(entry.detail))
+                                    .child(div().flex_1().min_w_0().truncate().child(entry.detail))
                             })),
                     ),
             )
