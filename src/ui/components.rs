@@ -291,6 +291,8 @@ pub fn card_header(
 ) -> impl IntoElement {
     let theme = cx.theme();
     h_flex()
+        .w_full()
+        .min_w_0()
         .px_6()
         .py_4()
         .items_center()
@@ -300,9 +302,13 @@ pub fn card_header(
         .border_color(theme.border)
         .child(
             v_flex()
+                .flex_1()
+                .min_w_0()
                 .gap_1()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
@@ -311,13 +317,17 @@ pub fn card_header(
                 .when_some(description, |this, desc| {
                     this.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(desc),
                     )
                 }),
         )
-        .when_some(trailing, |this, el| this.child(el))
+        .when_some(trailing, |this, el| {
+            this.child(div().flex_shrink_0().child(el))
+        })
 }
 
 /// Page/section heading with subtitle.
@@ -328,10 +338,14 @@ pub fn section_heading(
 ) -> impl IntoElement {
     let theme = cx.theme();
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap_1p5()
         .pb_1()
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_lg()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
@@ -339,6 +353,8 @@ pub fn section_heading(
         )
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(subtitle.into()),
@@ -486,6 +502,8 @@ pub fn status_banner(ok: bool, message: impl Into<SharedString>, cx: &App) -> im
     };
 
     h_flex()
+        .w_full()
+        .min_w_0()
         .px_3p5()
         .py_2p5()
         .gap_2p5()
@@ -496,8 +514,8 @@ pub fn status_banner(ok: bool, message: impl Into<SharedString>, cx: &App) -> im
         .border_color(border)
         .text_xs()
         .text_color(fg)
-        .child(Icon::new(icon).size_4().text_color(fg))
-        .child(div().flex_1().child(message.into()))
+        .child(div().flex_shrink_0().child(Icon::new(icon).size_4().text_color(fg)))
+        .child(div().flex_1().min_w_0().child(message.into()))
 }
 
 /// Sleek shadcn segmented TabsList shell.
